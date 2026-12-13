@@ -8,10 +8,13 @@ of parsing text. Unhandled exceptions become a JSON 500 that carries the same
 request id and are logged with their traceback.
 """
 import logging
+import math
 import re
 import uuid
 
 from fastapi import Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -29,6 +32,27 @@ class ApiError(Exception):
         self.status_code = status_code
         self.code = code
         self.detail = detail
+
+
+def _as_text(value):
+    """Replace numbers that JSON cannot express (inf, nan) by their text form, recursively."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, dict):
+        return {key: _as_text(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_as_text(item) for item in value]
+    return value
+
+
+async def validation_error_response(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """422 in FastAPI's usual shape, with the rejected input made writable.
+
+    FastAPI's default handler echoes the rejected input as it arrived. A JSON
+    literal such as 1e400 or NaN arrives as a float Python's JSON encoder may
+    not write, so the 422 itself crashed into a 500.
+    """
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(_as_text(exc.errors()))})
 
 
 def request_id_from(request: Request) -> str:

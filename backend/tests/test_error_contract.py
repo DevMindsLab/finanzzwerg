@@ -60,9 +60,27 @@ def test_unusable_request_id_is_replaced(client):
 
 def test_existing_http_exception_keeps_detail_string(client, make_user):
     _, token = make_user()
-
     response = client.get("/api/v1/categories/999999", headers=auth(token))
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Category not found."
     assert "X-Request-ID" in response.headers
+
+
+@pytest.mark.parametrize("literal", ["1e99999999", "NaN", "Infinity", "-Infinity"])
+def test_non_finite_json_number_is_a_422_not_a_500(client, make_user, literal):
+    # JSON has no way to write inf or nan, but Python's parser accepts these
+    # literals. The rejected input used to be echoed into the 422 body as a
+    # float, which no JSON encoder may write, so the 422 itself crashed into a 500.
+    _, token = make_user()
+    body = f'{{"date": "2026-01-05", "description": "x", "amount": {literal}}}'.encode()
+
+    response = client.post(
+        "/api/v1/transactions/", content=body, headers={**auth(token), "Content-Type": "application/json"}
+    )
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail[0]["loc"] == ["body", "amount"]
+    assert "X-Request-ID" in response.headers
+    assert client.get("/api/v1/transactions/", headers=auth(token)).json()["items"] == []

@@ -2,10 +2,11 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.body_limit import BodySizeLimitMiddleware
-from app.api.errors import RequestIdMiddleware
+from app.api.errors import RequestIdMiddleware, validation_error_response
 from app.api.v1 import analytics, auth, budgets, categories, dashboard, imports, presets, rules, transactions
 from app.config import settings
 
@@ -32,6 +33,10 @@ app = FastAPI(
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
 )
+
+# Rejected input is echoed in the usual 422 shape, but numbers JSON cannot
+# express (inf, nan) become text instead of crashing the 422 into a 500.
+app.add_exception_handler(RequestValidationError, validation_error_response)
 
 # ── Request body size (innermost own middleware, so its 413 keeps the other headers) ──
 app.add_middleware(BodySizeLimitMiddleware)
