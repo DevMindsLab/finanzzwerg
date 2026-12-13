@@ -1,13 +1,16 @@
 import logging
 from contextlib import asynccontextmanager
+from functools import partial
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.body_limit import BodySizeLimitMiddleware
+from app.database import SessionLocal
 from app.api.errors import RequestIdMiddleware, validation_error_response
 from app.api.scopes import READ_METHODS, scope_guard
 from app.api.v1 import analytics, audit, auth, budgets, categories, dashboard, imports, presets, rules, tokens, transactions
@@ -16,7 +19,9 @@ from app.schemas.meta import HealthResponse
 from app.services.idempotency_service import (
     HEADER,
     REPLAYED_HEADER,
+    IdempotencyClaim,
     IdempotentReplay,
+    idempotency_service,
     request_hash,
 )
 
@@ -42,17 +47,26 @@ async def replayed_answer(request: Request, exc: IdempotentReplay) -> Response:
 
 
 class IdempotencyMiddleware:
-    """The `Idempotency-Key` of an agent's write (idempotency_service): the hash of the request before the app runs.
+    """The `Idempotency-Key` of an agent's write (idempotency_service): the hash of the request before the app runs,
+    the stored answer after it.
 
     Pure ASGI. A write that carries the header has its body read here as a whole and hashed (method, path
-    with query string, body; a multipart body with its boundary replaced); the key and the hash are left on
-    `request.state` for `get_auth_context`, which judges the key for an agent and ignores it for a user
-    session. Everything else — no header, a read — passes through untouched, and the app then reads the body
-    from the buffer instead of the server. The body limit wraps this middleware: the bytes it reads here are
-    counted there, and a body over the limit is refused as before.
+    with query string, body); the key and the hash are left on `request.state` for `get_auth_context`,
+    which judges the key for an agent and ignores it for a user session. Everything else — no header,
+    a read — passes through untouched, and the app then reads the body from the buffer instead of the
+    server. The body limit wraps this middleware: the bytes it reads here are counted there, and a body
+    over the limit is refused as before.
 
-    Innermost own middleware: its exceptions (422 of the key, 409 in progress) unwind to the error middleware,
-    and the replay answer of the exception handler passes back through it.
+    Once the route answered, the request whose transaction committed the key row ends it: a 2xx stores status and
+    JSON body, a 4xx releases the key (the route refused after its transaction, nothing was written); anything else
+    leaves the row as it is. A request that was rolled back owns no row (`agent_transaction` hands the row over only
+    after its commit), whatever it answered. This runs after the answer was sent, in a session of its own and off
+    the event loop; a failure is logged and never shown to the client. Only what the framework answers inside this
+    middleware passes here: an `ApiError` (a limit, the rate limit, the key's own refusals) is answered by the error
+    middleware outside, and never ends a row.
+
+    Innermost own middleware: its exceptions (422 of the key, 409 in progress) unwind to the error
+    middleware, and the replay answer of the exception handler passes back through it.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -82,6 +96,8 @@ class IdempotencyMiddleware:
             b"".join(message.get("body", b"") for message in messages if message["type"] == "http.request"),
         )
         buffered = list(messages)
+        status: int | None = None
+        body = bytearray()
 
         async def buffered_receive() -> Message:
             """The body as it arrived, once; from then on whatever the server says (a disconnect)."""
@@ -89,7 +105,45 @@ class IdempotencyMiddleware:
                 return buffered.pop(0)
             return await receive()
 
-        await self.app(scope, buffered_receive, send)
+        async def capturing_send(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body":
+                body.extend(message.get("body", b""))
+            await send(message)
+
+        await self.app(scope, buffered_receive, capturing_send)
+        await self._end_the_key(request, status, bytes(body))
+
+    async def _end_the_key(self, request: Request, status: int | None, body: bytes) -> None:
+        """Store the answer of the request that owns the key row, or release the key on a refusal."""
+        ctx = getattr(request.state, "auth", None)
+        claim = None if ctx is None else ctx.idempotency
+        if claim is None or claim.row_id is None or status is None:
+            return
+        if 200 <= status < 300:
+            end, verb = partial(idempotency_service.store, status_code=status, body=body), "stored"
+        elif 400 <= status < 500:
+            end, verb = idempotency_service.release, "released"
+        else:
+            return
+        try:
+            await run_in_threadpool(_end_the_key, end, claim)
+        except Exception:
+            logger.exception(
+                "The answer of %s %s (request id %s) could not be %s for its Idempotency-Key",
+                request.method,
+                request.url.path,
+                request.state.request_id,
+                verb,
+            )
+
+
+def _end_the_key(end, claim: IdempotencyClaim) -> None:
+    """In the threadpool, with a session of its own: the request's session is closed by then."""
+    with SessionLocal() as session:
+        end(session, claim)
 
 
 @asynccontextmanager

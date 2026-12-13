@@ -14,13 +14,14 @@ test can move the 24 hours.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
@@ -67,10 +68,11 @@ def request_hash(method: str, path: str, query: bytes, body: bytes) -> str:
 
 @dataclass
 class IdempotencyClaim:
-    """The key one request carries, and the key row its write's transaction claimed (`row_id`, None until then).
+    """The key one request carries, and the key row its write's transaction committed (`row_id`).
 
-    On the agent's AuthContext. The transaction that claims the row sets `row_id`; the middleware reads it after
-    the route answered and stores the answer only for the request that owns the row.
+    On the agent's AuthContext. `claim` decides inside the transaction and returns the row's id;
+    `agent_transaction` sets `row_id` only once it committed, so a request that was rolled back or
+    refused never owns a row: the middleware in app.main stores or releases only a committed one.
     """
 
     key: str
@@ -99,8 +101,10 @@ class IdempotencyService:
         """What an agent's write carries: the key (judged here) and the hash of the request."""
         return IdempotencyClaim(key=validate_key(key), request_hash=request_hash)
 
-    def claim(self, db: Session, ctx: AuthContext) -> None:
+    def claim(self, db: Session, ctx: AuthContext) -> int | None:
         """The decision for a write with a key, in its transaction and under the token's row lock.
+
+        Returns the id of the key row this transaction writes (None without a key).
 
         Nothing to do without a key. With one, the token's row for this key decides:
         no row — it is inserted here, with the write (response NULL); a stored answer and the same hash —
@@ -146,7 +150,30 @@ class IdempotencyService:
             raise ApiError(422, CONFLICT, CONFLICT_DETAIL)
         else:
             raise ApiError(409, IN_PROGRESS, IN_PROGRESS_DETAIL)
-        claim.row_id = row.id
+        return row.id
+
+    def store(self, db: Session, claim: IdempotencyClaim, status_code: int, body: bytes) -> None:
+        """The answer of the request that owns the row — its transaction committed it —, after the route answered: the
+        status and the JSON body (None for no body, a 204). Only a row still without an answer is written, in a
+        session of its own."""
+        stored = json.loads(body) if body else None
+        db.execute(
+            update(IdempotencyKey)
+            .where(IdempotencyKey.id == claim.row_id, IdempotencyKey.response_status.is_(None))
+            .values(response_status=status_code, response_body=stored)
+        )
+        db.commit()
+
+    def release(self, db: Session, claim: IdempotencyClaim) -> None:
+        """The route refused the request (4xx) after its transaction had committed the row: nothing was written —
+        the four routes that answer their 404 after the block looked the row up inside it and found nothing —,
+        so the key is free again and the same key can be retried. Never a rolled back row: `row_id` is set only
+        after the commit, so a refusal raised inside the transaction (its rollback undid the claim) does not come
+        here, and a refused take-over leaves the stranded row to the 24 hour rule."""
+        db.execute(
+            delete(IdempotencyKey).where(IdempotencyKey.id == claim.row_id, IdempotencyKey.response_status.is_(None))
+        )
+        db.commit()
 
 
 idempotency_service = IdempotencyService()

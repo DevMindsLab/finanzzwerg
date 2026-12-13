@@ -1,16 +1,22 @@
-"""The Idempotency-Key of an agent's write: the key's value, the row its transaction claims, and the answer a retry gets
-(idempotency_service, agent_writes.agent_transaction, the middleware in app.main)."""
+"""The Idempotency-Key of an agent's write: the key's value, the row its transaction claims, the answer stored after the
+route answered, and what a retry gets (idempotency_service, agent_writes.agent_transaction, the middleware in app.main)."""
 from __future__ import annotations
 
 import json
+import logging
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from agent_helpers import REQUEST_ID, actions, agent
-from helpers import API, auth, list_transactions
+from helpers import API, auth, create_category, list_transactions
 from idem_helpers import HEADER, JSON, KEY, clock, hash_of, keys, post_body, response_less_row, stored_response, with_key
 from lock_helpers import TIMEOUT, a_held_after_its_count, request_in_thread
+
+from app.services.idempotency_service import IdempotencyService
+from app.services.rate_limit_service import RateLimiter
+from app.services.transaction_service import transaction_service
 
 TXNS = f"{API}/transactions"
 CATS = f"{API}/categories"
@@ -122,24 +128,297 @@ def test_the_same_key_for_another_request_answers_idempotency_conflict(client, m
     assert [(r.id, r.request_hash, r.response_status, r.response_body, r.created_at) for r in after] == [before]
 
 
+# ── The answer is stored after the route answered ────────────────────────────
+
+
+def test_idempotent_replay_returns_same_response_without_second_write(client, make_user, db):
+    """The same key and the same body, twice: the second answers what the first did — the status, the JSON, byte for
+    byte — with `Idempotent-Replayed: true` and its own request id; one transaction, one audit row, and the key row
+    holds the first answer."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+
+    first = client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload())
+    second = client.post(f"{TXNS}/", headers={**with_key(writer.headers), "X-Request-ID": "agent-run-0002"}, json=_payload())
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    assert second.content == first.content
+    assert second.json() == first.json()
+    assert REPLAYED not in first.headers
+    assert second.headers[REPLAYED] == "true"
+    assert second.headers["X-Request-ID"] == "agent-run-0002"
+    assert len(list_transactions(client, jwt)) == 1
+    assert actions(db, writer.token.id) == ["transaction.create"]
+    row, = keys(db, writer.token.id)
+    assert (row.key, row.response_status, row.response_body) == (KEY, 201, first.json())
+
+
+def test_a_204_is_stored_and_replayed_as_a_204_with_the_header(client, make_user, db):
+    """A delete: the status is stored, no body. The replay is a 204 with the header — not the 404 the row's absence
+    would answer were the delete attempted again."""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"allow_delete": True})
+    txn = client.post(f"{TXNS}/", headers=auth(jwt), json=_payload()).json()
+
+    first = client.delete(f"{TXNS}/{txn['id']}", headers=with_key(writer.headers))
+    second = client.delete(f"{TXNS}/{txn['id']}", headers=with_key(writer.headers))
+
+    assert (first.status_code, second.status_code) == (204, 204), second.text
+    assert first.content == second.content == b""
+    assert REPLAYED not in first.headers and second.headers[REPLAYED] == "true"
+    assert list_transactions(client, jwt) == []
+    assert actions(db, writer.token.id) == ["transaction.delete"]
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (204, None)
+
+
+def test_a_write_that_fails_inside_its_transaction_leaves_no_key_row_and_the_key_can_be_retried(client, make_user, db, monkeypatch):
+    """The key row is claimed and written inside the write's transaction: a write that fails after that — here after
+    its change was flushed — rolls back with its key row. Nothing stays, and the retry runs as the first time."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+    real = transaction_service.create_manual
+
+    def gone_after_flush(session, data, user_id):
+        real(session, data, user_id)  # written and flushed, like a service would
+        raise RuntimeError("connection lost before the commit")
+
+    monkeypatch.setattr(transaction_service, "create_manual", gone_after_flush)
+    failed = client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload())
+
+    assert failed.status_code == 500, failed.text
+    assert failed.json()["code"] == "internal_error"
+    assert REPLAYED not in failed.headers
+    assert keys(db) == []
+    assert list_transactions(client, jwt) == [] and actions(db, writer.token.id) == []
+    monkeypatch.setattr(transaction_service, "create_manual", real)
+
+    retried = client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload())
+
+    assert retried.status_code == 201, retried.text
+    assert REPLAYED not in retried.headers
+    assert [t["description"] for t in list_transactions(client, jwt)] == ["Coffee"]
+    assert actions(db, writer.token.id) == ["transaction.create"]
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (201, retried.json())
+
+
+def test_a_write_refused_inside_its_transaction_by_a_limit_leaves_no_key_row_and_the_key_can_be_retried(client, make_user, db):
+    """The limits are judged inside the transaction, after the key was claimed: a refusal rolls the key row back with
+    everything else, under the same key as under another one. Once the limit allows, the same key goes through."""
+    email, _ = make_user()
+    writer = agent(db, email, limits={"daily_writes": 1})  # allow_delete stays false
+    first = client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload())
+    assert first.status_code == 201, first.text  # the one write of the day
+
+    refused = [
+        (client.delete(f"{TXNS}/{first.json()['id']}", headers=with_key(writer.headers, f"{KEY}-c")), "allow_delete"),
+        (client.post(f"{TXNS}/", headers=with_key(writer.headers, f"{KEY}-b"), json=_payload(date="2026-01-06")), "daily_writes"),
+    ]
+
+    assert [(response.status_code, response.json()["code"], response.json()["detail"]) for response, _ in refused] == [
+        (422, "limit_exceeded", "Limit 'allow_delete'."),
+        (422, "limit_exceeded", "Limit 'daily_writes'."),
+    ]
+    assert all(REPLAYED not in response.headers for response, _ in refused)
+    assert [row.key for row in keys(db, writer.token.id)] == [KEY]
+    assert actions(db, writer.token.id) == ["transaction.create"]
+
+    writer.token.limits = None
+    db.commit()
+
+    retried = client.post(f"{TXNS}/", headers=with_key(writer.headers, f"{KEY}-b"), json=_payload(date="2026-01-06"))
+
+    assert retried.status_code == 201, retried.text
+    assert REPLAYED not in retried.headers
+    assert [row.key for row in keys(db, writer.token.id)] == [KEY, f"{KEY}-b"]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "detail"),
+    [
+        pytest.param("PATCH", f"{TXNS}/999999", "Transaction not found.", id="update-transaction"),
+        pytest.param("DELETE", f"{TXNS}/999999", "Transaction not found.", id="delete-transaction"),
+        pytest.param("PATCH", f"{CATS}/999999", "Category not found.", id="update-category"),
+        pytest.param("DELETE", f"{API}/rules/999999", "Rule not found.", id="delete-rule"),
+    ],
+)
+def test_a_404_answered_after_the_transaction_committed_releases_the_key(client, make_user, db, method, path, detail):
+    """The decision for a 4xx that comes out after the transaction committed — four routes answer their 404 that way:
+    they look the row up inside the transaction, find nothing, commit the key row alone and raise after the block.
+    Nothing was written, so the key row is released and the same key can be used again: a retry answers the same 404
+    or, should the row exist by then, does the write once. Stored, the key would replay a 404 for ever; left as it is,
+    it would answer 409 for 24 hours and then be taken over — both lock a key away for a request that did nothing."""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"allow_delete": True})
+
+    response = client.request(method, path, headers={**with_key(writer.headers), **JSON}, content=b'{"description": "Tea"}')
+
+    assert response.status_code == 404, response.text
+    assert response.json() == {"detail": detail}
+    assert REPLAYED not in response.headers
+    assert keys(db) == []
+    assert actions(db, writer.token.id) == []
+
+    with_key_afterwards = client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload())
+
+    assert with_key_afterwards.status_code == 201, with_key_afterwards.text
+    assert REPLAYED not in with_key_afterwards.headers
+    assert len(list_transactions(client, jwt)) == 1
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (201, with_key_afterwards.json())
+
+
+def test_a_refused_take_over_leaves_the_stranded_row_to_the_24_hour_rule(client, make_user, db, clock):
+    """A take-over that is then refused rolls back whole: the stranded row is as it was — the old hash, the old
+    timestamp, no answer — and is not the refused request's to release, whatever answered the refusal: the error
+    middleware outside (an ApiError, here the limit), or the framework inside (an HTTPException raised in the
+    transaction, here the 404 of nothing to categorize, whose response passes the idempotency middleware). Releasing
+    a rolled-back take-over would also race a second one: its UPDATE would find no row and end as a 500."""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"daily_writes": 0})
+    food = create_category(client, jwt, "Food")
+    stranded = response_less_row(
+        db, writer, path=f"{TXNS}/", body=_body(description="Old"), created_at=clock() - timedelta(hours=25)
+    )
+
+    by_limit = client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload(description="New"))
+    nothing_to_categorize = client.post(f"{TXNS}/999999/categorize", headers=with_key(writer.headers), json={"category_id": food["id"]})
+
+    assert (by_limit.status_code, nothing_to_categorize.status_code) == (422, 404), by_limit.text + nothing_to_categorize.text
+    assert by_limit.json() == {"detail": "Limit 'daily_writes'.", "code": "limit_exceeded", "request_id": REQUEST_ID}
+    assert nothing_to_categorize.json() == {"detail": "Transaction not found."}
+    assert REPLAYED not in nothing_to_categorize.headers
+    assert list_transactions(client, jwt) == [] and actions(db, writer.token.id) == []
+    row, = keys(db, writer.token.id)
+    assert row.id == stranded.id
+    assert row.request_hash == hash_of("POST", f"{TXNS}/", _body(description="Old"))
+    assert row.created_at == clock() - timedelta(hours=25)
+    assert (row.response_status, row.response_body) == (None, None)
+
+
+def test_a_write_refused_before_its_transaction_leaves_no_key_row(client, make_user, db, monkeypatch):
+    """What the framework or a route refuses before the write's transaction — validation, a missing category, a name
+    that exists, a missing scope, the rate limit — never reaches the key: no row, and the key works afterwards."""
+    email, _ = make_user()
+    writer = agent(db, email)
+    reader = agent(db, email, scopes=["read"])
+    refusals = [
+        (client.post(f"{TXNS}/", headers=with_key(writer.headers), json={"date": "2026-01-05"}), 422),  # validation
+        (client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload(category_id=999999)), 404),  # no such category
+        (client.post(f"{CATS}/", headers=with_key(writer.headers), json={"name": "Other"}), 409),  # the name exists: a route's own check
+        (client.post(f"{TXNS}/", headers=with_key(reader.headers), json=_payload()), 403),  # the read scope only
+    ]
+    monkeypatch.setattr("app.api.deps.rate_limiter", RateLimiter(limit=lambda: 0))
+    refusals.append((client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload()), 429))
+    for response, status in refusals:
+        assert response.status_code == status, response.text
+        assert keys(db) == []
+
+    monkeypatch.setattr("app.api.deps.rate_limiter", RateLimiter(limit=lambda: 120))
+
+    assert client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload()).status_code == 201
+    assert len(keys(db)) == 1
+
+
+def test_a_failure_to_store_the_answer_is_logged_and_the_answer_still_goes_out(client, make_user, db, monkeypatch, caplog):
+    """Storing runs after the answer was sent, in its own session: a failure there is logged with the request id and never
+    turned into an error for the client, whose answer is out already. The row stays without its answer, so the key answers
+    409 until the row is 24 hours old: a retry must not write twice."""
+    email, _ = make_user()
+    writer = agent(db, email)
+
+    def store_broken(self, session, claim, status_code, body):
+        raise RuntimeError("database gone after the answer")
+
+    monkeypatch.setattr(IdempotencyService, "store", store_broken)
+    with caplog.at_level(logging.ERROR, logger="app.main"):
+        response = client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload())
+
+    assert response.status_code == 201, response.text
+    assert REPLAYED not in response.headers
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (None, None)
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert len(errors) == 1, [record.getMessage() for record in errors]
+    assert REQUEST_ID in errors[0].getMessage() and "Idempotency-Key" in errors[0].getMessage()
+    assert client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload()).status_code == 409
+
+
+def test_a_replay_is_rate_limited_as_any_request_is(client, make_user, db, monkeypatch):
+    """A replay is a request like any other: the rate limit is judged in front of it (in `get_auth_context`, as is the
+    token), so a replay over the limit answers 429 and the stored answer waits for the next one."""
+    email, _ = make_user()
+    writer = agent(db, email)
+    body = _body()
+    stored = stored_response(db, writer, path=f"{TXNS}/", body=body, status=201, response={"id": 41})
+    monkeypatch.setattr("app.api.deps.rate_limiter", RateLimiter(limit=lambda: 0))
+
+    response = post_body(client, f"{TXNS}/", body, with_key(writer.headers))
+
+    assert response.status_code == 429, response.text
+    assert response.json() == {"detail": "Rate limit exceeded.", "code": "rate_limited", "request_id": REQUEST_ID}
+    assert "Retry-After" in response.headers
+    assert REPLAYED not in response.headers
+    assert [(row.id, row.response_status, row.response_body) for row in keys(db)] == [(stored.id, 201, {"id": 41})]
+
+
+def test_a_create_whose_name_check_precedes_the_transaction_answers_409_on_a_retry_not_the_stored_201(client, make_user, db):
+    """Known gap, pinned so that a change is a decision: three create routes look the name up in front of their
+    transaction (categories, budgets, presets), so a retry with the key meets that lookup first and gets its 409 —
+    true, since the first run created the row, but not the stored 201 with `Idempotent-Replayed: true`. The claim
+    cannot move in front of it from inside `agent_transaction`; the lookup belongs under the lock, after the claim.
+    Every other write decides inside the transaction and replays."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+
+    first = client.post(f"{CATS}/", headers=with_key(writer.headers), json={"name": "Spare"})
+    second = client.post(f"{CATS}/", headers=with_key(writer.headers), json={"name": "Spare"})
+
+    assert (first.status_code, second.status_code) == (201, 409), second.text
+    assert second.json() == {"detail": "Category 'Spare' already exists."}
+    assert REPLAYED not in second.headers
+    assert "Spare" in _names(client, jwt, "categories")
+    assert actions(db, writer.token.id) == ["category.create"]
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (201, first.json())  # stored, just not reached by the retry
+
+
 # ── In progress ──────────────────────────────────────────────────────────────
 
 
-def test_a_second_request_with_the_key_of_a_write_in_progress_answers_409(client, make_user, db):
+def test_a_second_request_with_the_key_of_a_write_in_progress_answers_409(client, make_user, db, monkeypatch):
     """Request A is held inside its transaction, after its count; B arrives with the same key and waits for the token's
-    row lock. A commits, B takes the lock and finds the key row without its answer: 409 `idempotency_in_progress`."""
+    row lock. A commits and its answer goes out, but its storing is held back here; B takes the lock and finds the key
+    row without its answer: 409 `idempotency_in_progress`, nothing written. (Had A's storing run meanwhile, B would
+    have found the answer and replayed it — the other legitimate outcome of this race.)"""
     email, jwt = make_user()
     writer = agent(db, email)
+    storing = threading.Event()
+    release_store = threading.Event()
+    real_store = IdempotencyService.store
+
+    def store_held(self, session, claim, status_code, body):
+        storing.set()
+        assert release_store.wait(TIMEOUT), "request A's answer was never stored"
+        real_store(self, session, claim, status_code, body)
+
+    monkeypatch.setattr(IdempotencyService, "store", store_held)
     with a_held_after_its_count() as rendezvous:
         a_thread, a = request_in_thread(lambda: client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload()))
         assert rendezvous.a_counted.wait(TIMEOUT), "request A never reached its count"
         b_thread, b = request_in_thread(lambda: client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload()))
         try:
             assert rendezvous.b_arrived.wait(TIMEOUT), "request B never reached the token's row lock"
+            # With the lock B is blocked in the database and cannot answer before A commits: let A go without waiting for B.
+            rendezvous.release_a.set()
         finally:
             rendezvous.release_a.set()
-        a_thread.join(TIMEOUT)
+        assert storing.wait(TIMEOUT), "request A never came to store its answer"
         b_thread.join(TIMEOUT)
+        release_store.set()
+        a_thread.join(TIMEOUT)
         assert not a_thread.is_alive() and not b_thread.is_alive(), "a request did not finish"
 
     assert a["response"].status_code == 201, a["response"].text
@@ -149,6 +428,8 @@ def test_a_second_request_with_the_key_of_a_write_in_progress_answers_409(client
     assert REPLAYED not in refused.headers
     assert [t["description"] for t in list_transactions(client, jwt)] == ["Coffee"]
     assert actions(db, writer.token.id) == ["transaction.create"]
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (201, a["response"].json())  # A's answer, once A was let go
 
 
 def test_a_key_without_an_answer_answers_409_while_under_24_hours_old_and_is_taken_over_from_then(client, make_user, db, clock):
@@ -181,7 +462,7 @@ def test_a_key_without_an_answer_answers_409_while_under_24_hours_old_and_is_tak
     assert row.id == stranded.id
     assert row.request_hash == hash_of("POST", f"{TXNS}/", body) == stranded.request_hash  # the same request: the hash stays
     assert row.created_at == clock()  # the timestamp was reset
-    assert row.response_status is None
+    assert (row.response_status, row.response_body) == (201, response.json())  # and this request's answer stored
 
 
 def test_a_taken_over_row_holds_the_new_hash_and_the_old_request_is_a_conflict_from_then(client, make_user, db, clock):

@@ -19,6 +19,9 @@ The `Idempotency-Key` of a write is claimed right after the lock, in the same
 transaction (`idempotency_service.claim`): two requests with one key wait for
 each other on the lock, the key row is written with the change, and a replay
 or a refusal ends the transaction like any exception — nothing is left behind.
+The row's id reaches the context only once the transaction committed: the
+middleware ends the row (stored answer, released key) only for the request
+whose transaction committed it.
 """
 from __future__ import annotations
 
@@ -114,12 +117,18 @@ class FlushOnlySession:
 def agent_transaction(db: Session, ctx: AuthContext) -> Iterator[FlushOnlySession]:
     """The transaction of one agent write: the token's row locked first, the Idempotency-Key (if any) claimed right
     after it, then the flush-only view of `db`, committed once after the audit rows, rolled back on any exception
-    (which releases the lock too)."""
+    (which releases the lock too).
+
+    After the commit the key row's id is handed to the context (`IdempotencyClaim.row_id`): a request that was
+    rolled back never owns the row it claimed.
+    """
     try:
         lock_token(db, ctx)
-        idempotency_service.claim(db, ctx)
+        row_id = idempotency_service.claim(db, ctx)
         yield FlushOnlySession(db)
         db.commit()
+        if ctx.idempotency is not None:
+            ctx.idempotency.row_id = row_id
     except BaseException:
         db.rollback()
         raise
