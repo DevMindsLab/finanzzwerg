@@ -1,6 +1,7 @@
 """The upload size limit holds while the request body is read, not after buffering it."""
 import pytest
 from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartParser
 
 from app.config import settings
 from helpers import API, auth
@@ -11,6 +12,27 @@ MB = 1024 * 1024
 @pytest.fixture(autouse=True)
 def one_megabyte_limit(monkeypatch):
     monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 1)
+
+
+@pytest.fixture
+def multipart_parse(monkeypatch):
+    """Log entering and returning from MultiPartParser.parse.
+
+    The parser writes to the upload, it does not read it, so the observable
+    boundary is the outcome of parse(): a body cut off by the limit leaves
+    the parser entered but never returned.
+    """
+    events: list[str] = []
+    original = MultiPartParser.parse
+
+    async def parse(self):
+        events.append("entered")
+        form = await original(self)
+        events.append("returned")
+        return form
+
+    monkeypatch.setattr(MultiPartParser, "parse", parse)
+    return events
 
 
 @pytest.fixture
@@ -115,14 +137,16 @@ def test_declared_content_length_over_limit_is_413_without_reading(client, make_
     assert client.get(f"{API}/imports/", headers=auth(token)).json() == []
 
 
-def test_oversized_body_is_rejected_before_the_multipart_parser_runs(client, make_user, file_reads):
+def test_oversized_body_is_rejected_before_the_multipart_parser_runs(client, make_user, multipart_parse):
     _, token = make_user()
 
     response = _upload(client, token, _csv_of_size(3 * MB))
 
     assert response.status_code == 413, response.text
     assert response.json()["detail"] == "Request body exceeds the 1 MB limit."
-    assert file_reads == []
+    # Entered, never returned: the parser was cut off mid-stream instead of
+    # buffering the whole body. A "returned" would mean the body got through.
+    assert multipart_parse == ["entered"]
     assert client.get(f"{API}/imports/", headers=auth(token)).json() == []
 
 
@@ -149,3 +173,13 @@ def test_body_limit_ignores_get_requests(client):
     response = client.get("/health")
 
     assert response.status_code == 200
+
+
+def test_delete_body_is_limited_too(client):
+    # DELETE /auth/me takes a JSON body and FastAPI buffers it before the
+    # CurrentUser dependency runs, so without the limit an anonymous client
+    # could push an unbounded body into memory.
+    response = client.request("DELETE", f"{API}/auth/me", json={"password": "x" * (3 * MB)})
+
+    assert response.status_code == 413, response.text
+    assert response.json()["detail"] == "Request body exceeds the 1 MB limit."

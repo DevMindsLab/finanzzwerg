@@ -10,7 +10,6 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import settings
 
-_METHODS_WITH_BODY = frozenset({"POST", "PUT", "PATCH"})
 _BODY_ALLOWANCE_BYTES = 1024 * 1024
 
 
@@ -34,9 +33,13 @@ class BodySizeLimitMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] not in _METHODS_WITH_BODY:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        # Every method, not only POST/PUT/PATCH: FastAPI buffers a body before
+        # the endpoint's dependencies run (DELETE /auth/me takes JSON and would
+        # otherwise be readable unauthenticated). Bytes are only counted when
+        # the app calls receive, so a request without a body pays nothing.
 
         limit_mb = settings.MAX_UPLOAD_SIZE_MB
         max_bytes = limit_mb * 1024 * 1024 + _BODY_ALLOWANCE_BYTES
