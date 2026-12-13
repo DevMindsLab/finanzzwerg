@@ -117,7 +117,8 @@ def test_import_skips_manually_entered_duplicate_with_exponent_amount(client, ma
     _assert_import_counts_as_duplicate(client, token, created.json(), "100.00")
 
 
-@pytest.mark.parametrize("amount", ["1E+30", "123456789012.00"])
+# The huge exponents used to overflow the decimal context inside the bound itself (a 500).
+@pytest.mark.parametrize("amount", ["1E+30", "123456789012.00", "1E+1000000", "-1E+1000000", "1e99999999"])
 def test_manual_amount_above_the_column_limit_is_422(client, make_user, amount):
     # Numeric(12,2) overflows at the database, which would surface as a 500.
     _, token = make_user()
@@ -129,11 +130,22 @@ def test_manual_amount_above_the_column_limit_is_422(client, make_user, amount):
     assert list_transactions(client, token) == []
 
 
-def test_update_amount_above_the_column_limit_is_422(client, make_user):
+@pytest.mark.parametrize("amount", ["9999999999.99", "-9999999999.99"])
+def test_manual_amount_just_inside_the_column_is_accepted(client, make_user, amount):
+    _, token = make_user()
+
+    r = client.post(URL, headers=auth(token), json=_payload(amount=amount))
+
+    assert r.status_code == 201, r.text
+    assert r.json()["amount"] == amount
+
+
+@pytest.mark.parametrize("amount", ["1E+30", "1E+1000000", 10000000000.0])
+def test_update_amount_above_the_column_limit_is_422(client, make_user, amount):
     _, token = make_user()
     created = client.post(URL, headers=auth(token), json=_payload()).json()
 
-    r = client.patch(f"{URL}{created['id']}", headers=auth(token), json={"amount": "1E+30"})
+    r = client.patch(f"{URL}{created['id']}", headers=auth(token), json={"amount": amount})
 
     assert r.status_code == 422, r.text
     assert "Amount must be below 9999999999.99." in r.text

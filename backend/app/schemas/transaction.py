@@ -10,11 +10,20 @@ from app.schemas.guards import reject_nulls
 # Numeric(12,2) holds ten digits before the decimal point; a larger amount
 # overflows at the database (a 500), so the write schemas refuse it first.
 AMOUNT_COLUMN_LIMIT = Decimal("10000000000")
+AMOUNT_TOO_LARGE = "Amount must be below 9999999999.99."
 
 
 def _amount_fits_column(value: Decimal | None) -> Decimal | None:
-    if value is not None and abs(value) >= AMOUNT_COLUMN_LIMIT:
-        raise ValueError(f"Amount must be below {AMOUNT_COLUMN_LIMIT - Decimal('0.01')}.")
+    if value is None:
+        return value
+    try:
+        # copy_abs() does no context arithmetic: abs() would itself overflow the
+        # decimal context for a huge exponent such as 1E+1000000 and answer 500.
+        too_large = value.copy_abs() >= AMOUNT_COLUMN_LIMIT
+    except ArithmeticError as exc:  # a non-finite value never gets this far, but never a 500
+        raise ValueError(AMOUNT_TOO_LARGE) from exc
+    if too_large:
+        raise ValueError(AMOUNT_TOO_LARGE)
     return value
 
 
