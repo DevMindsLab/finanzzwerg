@@ -6,6 +6,8 @@ overrides in `api_tokens.limits`; a stored null removes that limit, so
 """
 from __future__ import annotations
 
+import math
+import re
 from decimal import Decimal, InvalidOperation
 
 from app.config import AGENT_LIMITS
@@ -13,6 +15,9 @@ from app.config import AGENT_LIMITS
 LIMIT_KEYS = tuple(AGENT_LIMITS)
 _COUNT_LIMITS = ("max_bulk", "daily_writes")
 _AMOUNT_LIMITS = ("budget_max_change_pct", "budget_max_change_abs")
+# A string amount is a plain decimal literal and nothing else: no whitespace, sign,
+# underscores, exponent notation or digits outside ASCII (what Decimal() would still take).
+_DECIMAL_LITERAL = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 
 
 def validate_limits(value: dict | None) -> dict | None:
@@ -48,17 +53,31 @@ def validate_limits(value: dict | None) -> dict | None:
 
 
 def _as_amount(key: str, item: object) -> str | float:
+    not_an_amount = f"Limit {key} must be an amount."
     try:
         if isinstance(item, bool) or not isinstance(item, (int, float, str, Decimal)):
             raise InvalidOperation
+        if isinstance(item, str) and not _DECIMAL_LITERAL.fullmatch(item):
+            raise InvalidOperation
         amount = Decimal(str(item))
     except (InvalidOperation, ValueError):
-        raise ValueError(f"Limit {key} must be an amount.") from None
-    if not amount.is_finite() or amount < 0:
+        raise ValueError(not_an_amount) from None
+    if not amount.is_finite():
+        raise ValueError(not_an_amount)
+    if amount < 0:
         raise ValueError(f"Limit {key} must be at least 0.")
     if key == "budget_max_change_pct":
-        return int(amount) if amount == amount.to_integral_value() else float(amount)
-    return str(amount.quantize(Decimal("0.01")))
+        if amount == amount.to_integral_value():
+            return int(amount)
+        as_float = float(amount)
+        if not math.isfinite(as_float):
+            raise ValueError(not_an_amount)
+        return as_float
+    try:
+        cents = amount.quantize(Decimal("0.01"))  # more digits than a decimal of this precision holds: not storable
+    except InvalidOperation:
+        raise ValueError(not_an_amount) from None
+    return str(cents) if cents else "0.00"  # a -0.0 arrives here as -0.00; a zero is stored without a sign
 
 
 def effective_limits(token) -> dict:

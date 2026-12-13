@@ -143,6 +143,31 @@ def test_bad_limits_are_422_with_the_services_message(client, make_user):
     assert listed(client, jwt)[0]["limits"] == {"max_bulk": 3}
 
 
+@pytest.mark.parametrize(
+    "amount",
+    ["1e30", "1e26", 1e26, 10**27, " 5", "1_000", "１２", -0.0],
+    ids=["exponent-string", "exponent-string-26", "number", "long-integer", "space", "underscore", "unicode-digits", "negative-zero"],
+)
+def test_an_amount_that_cannot_be_stored_is_422_never_500(client, make_user, amount):
+    """The create path refuses it before anything is written; the stored token stays as it was on update."""
+    _, jwt = make_user()
+    token = created(client, jwt, limits={"max_bulk": 3})
+
+    created_response = create(client, jwt, name="second", limits={"budget_max_change_abs": amount})
+    patched = update(client, jwt, token["id"], {"limits": {"budget_max_change_abs": amount}})
+
+    if amount == -0.0:  # storable: a zero is a zero, whichever sign the float carried
+        assert created_response.status_code == 201, created_response.text
+        assert created_response.json()["limits"] == {"budget_max_change_abs": "0.00"}
+        assert (patched.status_code, patched.json()["limits"]) == (200, {"budget_max_change_abs": "0.00"})
+    else:
+        for response in (created_response, patched):
+            assert response.status_code == 422, response.text
+            assert response.json() == {"detail": "Limit budget_max_change_abs must be an amount."}
+        assert [entry["name"] for entry in listed(client, jwt)] == ["cli"]
+        assert listed(client, jwt)[0]["limits"] == {"max_bulk": 3}
+
+
 def test_every_field_at_once(client, make_user, db):
     _, jwt = make_user()
     token = created(client, jwt)
