@@ -84,3 +84,55 @@ def test_non_finite_json_number_is_a_422_not_a_500(client, make_user, literal):
     assert detail[0]["loc"] == ["body", "amount"]
     assert "X-Request-ID" in response.headers
     assert client.get("/api/v1/transactions/", headers=auth(token)).json()["items"] == []
+
+
+SECRET = "hunter2-the-secret"
+
+@pytest.mark.parametrize(
+    "method, path, body, field, secret",
+    [
+        pytest.param("post", "/api/v1/auth/login", {"email": "user@example.com", "password": [SECRET]}, "password", SECRET, id="login-list-password"),
+        pytest.param("post", "/api/v1/auth/login", {"email": "user@example.com", "password": 24681012}, "password", "24681012", id="login-number-password"),
+        pytest.param("post", "/api/v1/tokens/", {"name": "cli", "scopes": ["read"], "expires_in_days": None, "password": None}, "password", "", id="token-null-password"),
+        # too short for the profile's new_password, whose name ends in password too
+        pytest.param("patch", "/api/v1/auth/me", {"new_password": "s3cret!"}, "new_password", "s3cret!", id="profile-new-password"),
+    ],
+)
+def test_rejected_secret_is_not_echoed_in_the_422(client, make_user, method, path, body, field, secret):
+    """The secret field itself fails validation, so pydantic's `input` would be its value."""
+    _, jwt = make_user()
+
+    response = client.request(method.upper(), path, json=body, headers=auth(jwt))
+
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["body", field]
+    assert "input" not in error, error  # the entry keeps its type, loc, msg and ctx; the input is dropped
+    if secret:  # a null password has no value to look for
+        assert secret not in response.text
+
+
+@pytest.mark.parametrize(
+    "body, echoed",
+    [
+        pytest.param({"password": SECRET}, {}, id="missing-field-echoes-the-body"),
+        pytest.param([{"email": "user@example.com", "password": SECRET}], [{"email": "user@example.com"}], id="body-level-echoes-the-list"),
+    ],
+)
+def test_secret_inside_an_echoed_body_is_dropped(client, body, echoed):
+    """A missing-field or body-level error echoes the whole body as `input`; the secret keys go, the rest stays."""
+    response = client.post("/api/v1/auth/login", json=body)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["input"] == echoed
+    assert SECRET not in response.text
+
+
+def test_other_rejected_input_is_still_echoed(client):
+    response = client.post("/api/v1/auth/register", json={"email": "not-an-email", "password": SECRET})
+
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["body", "email"]
+    assert error["input"] == "not-an-email"
+    assert "ctx" in error  # untouched: only the input of a secret entry is dropped

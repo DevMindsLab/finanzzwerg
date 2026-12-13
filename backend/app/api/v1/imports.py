@@ -1,3 +1,5 @@
+import os
+
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
@@ -114,7 +116,7 @@ async def upload_csv(
         negate_amount=negate_amount,
     )
 
-    job = import_service.create_job(db, file.filename, profile, current_user.id)
+    job = import_service.create_job(db, os.path.basename(file.filename), profile, current_user.id)
     background_tasks.add_task(_run_import, job.id, content)
     return job
 

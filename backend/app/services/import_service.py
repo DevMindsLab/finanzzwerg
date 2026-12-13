@@ -5,6 +5,7 @@ Import service — orchestrates CSV upload → parse → persist → rule-apply 
 import logging
 from datetime import datetime, timezone
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.csv_parser import ParseResult, parse_csv
@@ -81,18 +82,25 @@ class ImportService:
                     duplicates += 1
                     continue
 
-                hashes_in_file.add(parsed.hash)
-                new_txns.append(
-                    TransactionCreate(
-                        user_id=user_id,
-                        date=parsed.date,
-                        amount=parsed.amount,
-                        description=parsed.description,
-                        import_job_id=job_id,
-                        raw_data=parsed.raw_data,
-                        hash=parsed.hash,
+                try:
+                    new_txns.append(
+                        TransactionCreate(
+                            user_id=user_id,
+                            date=parsed.date,
+                            amount=parsed.amount,
+                            description=parsed.description,
+                            import_job_id=job_id,
+                            raw_data=parsed.raw_data,
+                            hash=parsed.hash,
+                        )
                     )
-                )
+                except ValidationError as exc:
+                    # A row the transaction schema refuses (an amount Numeric(12,2) cannot
+                    # hold) is a row error like one the parser cannot read, not a failed job.
+                    reasons = "; ".join(error["msg"].removeprefix("Value error, ") for error in exc.errors())
+                    result.errors.append(f"Row {parsed.row}: {reasons}")
+                    continue
+                hashes_in_file.add(parsed.hash)
 
             # Persist
             if new_txns:

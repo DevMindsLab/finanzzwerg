@@ -186,12 +186,22 @@ class TransactionService:
         db.commit()
         return txns
 
+    # What the deduplication hash is made of (see app.core.csv_parser._compute_hash).
+    _HASHED_FIELDS = frozenset({"date", "amount", "description"})
+
     def update(self, db: Session, txn_id: int, data: TransactionUpdate, user_id: int) -> Transaction | None:
         txn = self.get_by_id(db, txn_id, user_id)
         if not txn:
             return None
-        for field, value in data.model_dump(exclude_unset=True).items():
+        changes = data.model_dump(exclude_unset=True)
+        for field, value in changes.items():
             setattr(txn, field, value)
+        # A row entered by hand carries the parser's hash so that a later import of
+        # the same row is skipped (see create_manual); the hash follows an edit of
+        # what it is made of. An imported row keeps its hash instead, whatever is
+        # edited, so a re-import of its file still skips it.
+        if txn.import_job_id is None and self._HASHED_FIELDS & changes.keys():
+            txn.hash = _compute_hash(txn.date, txn.amount, txn.description)
         db.commit()
         db.refresh(txn)
         return txn

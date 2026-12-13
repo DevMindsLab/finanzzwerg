@@ -63,8 +63,10 @@ def revoke_token(token_id: int, request: Request, db: Session = DB, ctx: AuthCon
     token = db.query(ApiToken).filter(ApiToken.id == token_id, ApiToken.user_id == ctx.user.id).first()
     if token is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found.")
-    if token.revoked_at is None:  # a second revoke changes nothing, so it has nothing to audit either
-        before = _state(token)
-        token_service.revoke(db, token.id, ctx.user.id, commit=False)
+    # The conditional UPDATE decides who revoked, not the read above: a request
+    # that finds the token revoked already (a second DELETE, or a concurrent one
+    # that got there first) changes nothing, so there is nothing to audit either.
+    before = _state(token)
+    if token_service.revoke_if_active(db, token.id, ctx.user.id, commit=False):
         audit_service.record(db, ctx, "token.revoke", "token", token.id, before, None, request.state.request_id)
         db.commit()

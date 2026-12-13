@@ -233,3 +233,26 @@ def test_revoke_is_idempotent(db, user):
     assert token_service.revoke(db, token.id, user.id) is True
     assert token.revoked_at == revoked_at
     assert token_service.verify(db, secret) is None
+
+
+def test_revoke_if_active_revokes_only_while_the_token_is_active(db, user):
+    """The revoke is one conditional UPDATE: a second call finds nothing left to revoke."""
+    token, secret = token_service.create(db, user.id, "cli", ["read"], None)
+
+    assert token_service.revoke_if_active(db, token.id, user.id) is True
+    db.commit()
+    revoked_at = db.query(ApiToken.revoked_at).filter(ApiToken.id == token.id).scalar()
+    assert revoked_at is not None
+    assert token_service.verify(db, secret) is None
+
+    assert token_service.revoke_if_active(db, token.id, user.id) is False
+    db.commit()
+    assert db.query(ApiToken.revoked_at).filter(ApiToken.id == token.id).scalar() == revoked_at
+
+
+def test_revoke_if_active_leaves_other_users_tokens_alone(db, user):
+    other = auth_service.register(db, UserRegister(email="other@example.com", password=PASSWORD))
+    token, secret = token_service.create(db, user.id, "cli", ["read"], None)
+
+    assert token_service.revoke_if_active(db, token.id, other.id) is False
+    assert token_service.verify(db, secret) is not None
