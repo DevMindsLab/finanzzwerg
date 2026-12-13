@@ -41,6 +41,17 @@ def hash_of(method: str, path: str, body: bytes = b"") -> str:
     return request_hash(method, path, query.encode("ascii"), body)
 
 
+def multipart(boundary: str, *parts: tuple[str, str | None, bytes]) -> tuple[str, bytes]:
+    """A multipart/form-data body with this boundary over the parts `(name, file name or None, content)`, and the
+    Content-Type header value that goes with it: the bytes a client puts on the wire."""
+    chunks = []
+    for name, filename, content in parts:
+        disposition = f'form-data; name="{name}"' + ("" if filename is None else f'; filename="{filename}"')
+        chunks.append(f"--{boundary}\r\nContent-Disposition: {disposition}\r\n\r\n".encode() + content + b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
 def _row(writer, key: str, method: str, path: str, body: bytes, created_at: datetime | None) -> IdempotencyKey:
     row = IdempotencyKey(
         user_id=writer.user.id, api_token_id=writer.token.id, key=key, request_hash=hash_of(method, path, body)

@@ -21,6 +21,7 @@ from app.services.idempotency_service import (
     REPLAYED_HEADER,
     IdempotencyClaim,
     IdempotentReplay,
+    hashed_body,
     idempotency_service,
     request_hash,
 )
@@ -51,11 +52,11 @@ class IdempotencyMiddleware:
     the stored answer after it.
 
     Pure ASGI. A write that carries the header has its body read here as a whole and hashed (method, path
-    with query string, body); the key and the hash are left on `request.state` for `get_auth_context`,
-    which judges the key for an agent and ignores it for a user session. Everything else — no header,
-    a read — passes through untouched, and the app then reads the body from the buffer instead of the
-    server. The body limit wraps this middleware: the bytes it reads here are counted there, and a body
-    over the limit is refused as before.
+    with query string, body — a multipart body by its parts, never by its boundary, `hashed_body`); the key and
+    the hash are left on `request.state` for `get_auth_context`, which judges the key for an agent and ignores
+    it for a user session. Everything else — no header, a read — passes through untouched, and the app then
+    reads the body from the buffer instead of the server. The body limit wraps this middleware: the bytes it
+    reads here are counted there, and a body over the limit is refused as before.
 
     Once the route answered, the request whose transaction committed the key row ends it: a 2xx stores status and
     JSON body, a 4xx releases the key (the route refused after its transaction, nothing was written); anything else
@@ -93,7 +94,10 @@ class IdempotencyMiddleware:
             scope["method"],
             scope["path"],
             scope["query_string"],
-            b"".join(message.get("body", b"") for message in messages if message["type"] == "http.request"),
+            hashed_body(
+                request.headers.get("content-type"),
+                b"".join(message.get("body", b"") for message in messages if message["type"] == "http.request"),
+            ),
         )
         buffered = list(messages)
         status: int | None = None

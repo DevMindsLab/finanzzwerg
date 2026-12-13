@@ -11,7 +11,19 @@ import pytest
 
 from agent_helpers import REQUEST_ID, actions, agent
 from helpers import API, auth, create_category, list_transactions
-from idem_helpers import HEADER, JSON, KEY, clock, hash_of, keys, post_body, response_less_row, stored_response, with_key
+from idem_helpers import (
+    HEADER,
+    JSON,
+    KEY,
+    clock,
+    hash_of,
+    keys,
+    multipart,
+    post_body,
+    response_less_row,
+    stored_response,
+    with_key,
+)
 from lock_helpers import TIMEOUT, a_held_after_its_count, request_in_thread
 
 from app.services.idempotency_service import IdempotencyService
@@ -20,6 +32,8 @@ from app.services.transaction_service import transaction_service
 
 TXNS = f"{API}/transactions"
 CATS = f"{API}/categories"
+IMPORTS = f"{API}/imports/upload"
+CSV = b"date,amount,description\r\n2026-01-07,-1.00,Supermarkt\r\n"
 INVALID_KEY_DETAIL = "Idempotency-Key must be 1 to 128 printable ASCII characters (33 to 126)."
 CONFLICT_DETAIL = "Idempotency-Key was already used for another request."
 IN_PROGRESS_DETAIL = "A request with this Idempotency-Key is still in progress."
@@ -486,6 +500,161 @@ def test_a_taken_over_row_holds_the_new_hash_and_the_old_request_is_a_conflict_f
 
     assert again.status_code == 422, again.text
     assert again.json()["code"] == "idempotency_conflict"
+
+
+# ── Multipart uploads ───────────────────────────────────────────────────────
+
+
+def _upload(
+    client, writer, *, content: bytes = CSV, filename: str = "export.csv", key: str = KEY, form: dict | None = None, request_id: str = REQUEST_ID
+):
+    """An agent's CSV upload with the key, as a client sends it: a random boundary of its own every time."""
+    return client.post(
+        IMPORTS,
+        headers=with_key({**writer.headers, "X-Request-ID": request_id}, key),
+        files={"file": (filename, content, "text/csv")},
+        data=form,
+    )
+
+
+def test_the_same_upload_twice_with_the_same_key_starts_one_import_and_replays_it(client, make_user, db):
+    """Every request chooses its own multipart boundary, so the raw bodies of two identical uploads differ: the hash
+    covers the parts, not the bytes. The second upload answers the first one's 202 with `Idempotent-Replayed: true`
+    and its own request id; one import job, one import, one audit row, and the row holds the first answer."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+
+    first = _upload(client, writer)
+    second = _upload(client, writer, request_id="agent-run-0002")
+
+    assert first.status_code == 202, first.text
+    assert second.status_code == 202, second.text
+    assert second.content == first.content
+    assert REPLAYED not in first.headers and second.headers[REPLAYED] == "true"
+    assert second.headers["X-Request-ID"] == "agent-run-0002"
+    assert [job["id"] for job in client.get(f"{API}/imports/", headers=auth(jwt)).json()] == [first.json()["id"]]
+    assert [t["description"] for t in list_transactions(client, jwt)] == ["Supermarkt"]
+    assert actions(db, writer.token.id) == ["import.start"]
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (202, first.json())
+
+
+def test_two_multipart_bodies_with_the_same_parts_and_another_boundary_are_the_same_request(client, make_user, db):
+    """The boundary is read from the Content-Type and left out of the hash: two bodies with the same parts, each with
+    its own boundary on the wire, are one request. The parts are hashed as the route reads them: the name, the file
+    name and the content of each, form fields and the file alike."""
+    email, _ = make_user()
+    writer = agent(db, email)
+    parts = (("file", "export.csv", CSV), ("delimiter", None, b","))
+    type_a, body_a = multipart("----A", *parts)
+    type_b, body_b = multipart("----B", *parts)
+    assert body_a != body_b
+
+    first = client.post(IMPORTS, headers={**with_key(writer.headers), "Content-Type": type_a}, content=body_a)
+    second = client.post(IMPORTS, headers={**with_key(writer.headers), "Content-Type": type_b}, content=body_b)
+
+    assert first.status_code == 202, first.text
+    assert second.status_code == 202, second.text
+    assert second.content == first.content and second.headers[REPLAYED] == "true"
+    assert len(keys(db, writer.token.id)) == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"content": CSV.replace(b"-1.00", b"-2.00")}, id="another-file-content"),
+        pytest.param({"filename": "other.csv"}, id="another-file-name"),
+        pytest.param({"form": {"delimiter": ";"}}, id="another-form-field-value"),
+        pytest.param({"form": {"delimiter": ",", "encoding": "latin-1"}}, id="another-form-field-added"),
+    ],
+)
+def test_the_same_key_for_another_upload_answers_idempotency_conflict_and_imports_nothing(client, make_user, db, changes):
+    """The key is bound to one upload: another file content, another file name, another value of a form field or
+    another field is another request — 422 `idempotency_conflict`, no second job, no second import, no audit row,
+    the row as it was."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+    same = {"content": CSV, "filename": "export.csv", "form": {"delimiter": ","}}
+    first = _upload(client, writer, **same)
+    assert first.status_code == 202, first.text
+    row, = keys(db, writer.token.id)
+    before = (row.id, row.request_hash, row.response_status, row.response_body, row.created_at)
+
+    second = _upload(client, writer, **{**same, **changes})
+
+    assert second.status_code == 422, second.text
+    assert second.json() == {"detail": CONFLICT_DETAIL, "code": "idempotency_conflict", "request_id": REQUEST_ID}
+    assert REPLAYED not in second.headers
+    assert [job["id"] for job in client.get(f"{API}/imports/", headers=auth(jwt)).json()] == [first.json()["id"]]
+    assert [t["description"] for t in list_transactions(client, jwt)] == ["Supermarkt"]
+    assert actions(db, writer.token.id) == ["import.start"]
+    after, = keys(db, writer.token.id)
+    assert (after.id, after.request_hash, after.response_status, after.response_body, after.created_at) == before
+
+
+def test_an_upload_refused_before_or_inside_its_transaction_leaves_no_key_row(client, make_user, db):
+    """As for every write: a non-CSV name is refused by the route in front of its transaction, the daily limit inside
+    it. Neither leaves a key row; once the limit allows, the key goes through."""
+    email, _ = make_user()
+    writer = agent(db, email, limits={"daily_writes": 1})
+
+    not_csv = _upload(client, writer, filename="export.txt")
+    first = _upload(client, writer)
+    by_limit = _upload(client, writer, key=f"{KEY}-b", content=CSV.replace(b"-1.00", b"-2.00"))
+
+    assert (not_csv.status_code, first.status_code, by_limit.status_code) == (400, 202, 422), not_csv.text + by_limit.text
+    assert by_limit.json() == {"detail": "Limit 'daily_writes'.", "code": "limit_exceeded", "request_id": REQUEST_ID}
+    assert [row.key for row in keys(db, writer.token.id)] == [KEY]
+    assert actions(db, writer.token.id) == ["import.start"]
+
+    writer.token.limits = None
+    db.commit()
+
+    retried = _upload(client, writer, key=f"{KEY}-b", content=CSV.replace(b"-1.00", b"-2.00"))
+
+    assert retried.status_code == 202, retried.text
+    assert [row.key for row in keys(db, writer.token.id)] == [KEY, f"{KEY}-b"]
+
+
+def test_a_user_session_ignores_the_key_on_an_upload(client, make_user, db):
+    """The multipart body of a user's upload passes the middleware the same way, key or not: two identical uploads
+    with one key start two jobs (the import's own duplicate check is another matter), and no key row is written."""
+    _, jwt = make_user()
+    uploads = [
+        client.post(IMPORTS, headers={**auth(jwt), HEADER: KEY}, files={"file": ("export.csv", CSV, "text/csv")})
+        for _ in range(2)
+    ]
+
+    assert [response.status_code for response in uploads] == [202, 202]
+    assert all(REPLAYED not in response.headers for response in uploads)
+    assert [job["id"] for job in client.get(f"{API}/imports/", headers=auth(jwt)).json()] == sorted(
+        (uploads[0].json()["id"], uploads[1].json()["id"]), reverse=True
+    )
+    assert len({uploads[0].json()["id"], uploads[1].json()["id"]}) == 2
+    assert keys(db) == []
+
+
+def test_the_multipart_hash_covers_the_parts_not_the_boundary():
+    """What `request_hash` gets for a multipart body: the parts in their order, each with name, file name and content.
+    Same parts and another boundary: the same. Another content, file name, field or order: another. Anything that is
+    not a parsable multipart/form-data body is hashed as it is."""
+    from app.services.idempotency_service import hashed_body, request_hash
+
+    def of(content_type: str, body: bytes) -> str:
+        return request_hash("POST", IMPORTS, b"", hashed_body(content_type, body))
+
+    type_a, body_a = multipart("----A", ("file", "export.csv", CSV), ("delimiter", None, b","))
+    type_b, body_b = multipart("----B", ("file", "export.csv", CSV), ("delimiter", None, b","))
+    assert body_a != body_b
+    assert of(type_a, body_a) == of(type_b, body_b)
+    assert of(type_a, body_a) != of(*multipart("----A", ("file", "export.csv", CSV.replace(b"1.00", b"2.00")), ("delimiter", None, b",")))
+    assert of(type_a, body_a) != of(*multipart("----A", ("file", "other.csv", CSV), ("delimiter", None, b",")))
+    assert of(type_a, body_a) != of(*multipart("----A", ("file", "export.csv", CSV), ("delimiter", None, b";")))
+    assert of(type_a, body_a) != of(*multipart("----A", ("delimiter", None, b","), ("file", "export.csv", CSV)))  # another order
+    assert hashed_body("application/json", b'{"a": 1}') == b'{"a": 1}'
+    assert hashed_body(type_a, b"not a multipart body") == b"not a multipart body"
+    assert hashed_body("multipart/form-data", b"--A\r\n") == b"--A\r\n"  # no boundary declared
+    assert hashed_body(None, b"") == b""
 
 
 # ── The key's value ──────────────────────────────────────────────────────────

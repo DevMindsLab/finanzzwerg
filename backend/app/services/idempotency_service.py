@@ -8,8 +8,8 @@ finds a row without an answer answers 409 `idempotency_in_progress` until the ro
 over. Only a successful answer is stored (the middleware in app.main, after the route answered): a failed write
 rolled back with its row, a refused one never wrote one, and the same key can be retried either way.
 
-The hash covers the method, the path with its query string and the body. The clock is an attribute, so a
-test can move the 24 hours.
+The hash covers the method, the path with its query string and the body; a multipart body by its parts, never
+by its boundary (`hashed_body`). The clock is an attribute, so a test can move the 24 hours.
 """
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
+from python_multipart import MultipartParser
+from python_multipart.exceptions import FormParserError
+from python_multipart.multipart import parse_options_header
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
@@ -53,17 +56,93 @@ def validate_key(key: str) -> str:
     return key
 
 
-def request_hash(method: str, path: str, query: bytes, body: bytes) -> str:
-    """sha256 (hex) over the method, the path with its query string, and the body.
+def _sized(part: bytes) -> bytes:
+    """A part with its length in front, so no part can be read as two."""
+    return len(part).to_bytes(8, "big") + part
 
-    Each part is written with its length in front, so no part can be read as two.
-    """
+
+def request_hash(method: str, path: str, query: bytes, body: bytes) -> str:
+    """sha256 (hex) over the method, the path with its query string, and the body (`hashed_body` of a multipart one)."""
     target = path.encode("utf-8") + (b"?" + query if query else b"")
     hasher = hashlib.sha256()
     for part in (method.encode("ascii"), target, body):
-        hasher.update(len(part).to_bytes(8, "big"))
-        hasher.update(part)
+        hasher.update(_sized(part))
     return hasher.hexdigest()
+
+
+def multipart_parts(content_type: str | None, body: bytes) -> list[tuple[bytes, bytes, bytes]] | None:
+    """The parts of a multipart/form-data body as `(name, file name, content)`, in their order — what the route reads
+    of them (python-multipart, the parser Starlette uses); a part without a name or file name has b"" there. None for
+    any other content type, a body without a boundary, or one that does not parse."""
+    media_type, options = parse_options_header(content_type)
+    boundary = options.get(b"boundary")
+    if media_type != b"multipart/form-data" or boundary is None:
+        return None
+    parts: list[tuple[bytes, bytes, bytes]] = []
+    headers: dict[bytes, bytes] = {}
+    field = bytearray()
+    value = bytearray()
+    content = bytearray()
+    current: tuple[bytes, bytes] | None = None  # (name, file name) of the part being read
+
+    def on_header_field(data: bytes, start: int, end: int) -> None:
+        field.extend(data[start:end])
+
+    def on_header_value(data: bytes, start: int, end: int) -> None:
+        value.extend(data[start:end])
+
+    def on_header_end() -> None:
+        headers[bytes(field).lower()] = bytes(value)
+        field.clear()
+        value.clear()
+
+    def on_headers_finished() -> None:
+        nonlocal current
+        _, disposition = parse_options_header(headers.get(b"content-disposition"))
+        current = (disposition.get(b"name", b""), disposition.get(b"filename", b""))
+        headers.clear()
+        content.clear()
+
+    def on_part_data(data: bytes, start: int, end: int) -> None:
+        content.extend(data[start:end])
+
+    def on_part_end() -> None:
+        nonlocal current
+        if current is not None:
+            parts.append((*current, bytes(content)))
+        current = None
+
+    parser = MultipartParser(
+        boundary,
+        {
+            "on_header_field": on_header_field,
+            "on_header_value": on_header_value,
+            "on_header_end": on_header_end,
+            "on_headers_finished": on_headers_finished,
+            "on_part_data": on_part_data,
+            "on_part_end": on_part_end,
+        },
+    )
+    try:
+        parser.write(body)
+        parser.finalize()
+    except FormParserError:
+        return None
+    return parts
+
+
+def hashed_body(content_type: str | None, body: bytes) -> bytes:
+    """What `request_hash` gets as the body: the raw bytes — or, for a multipart/form-data body, its parts: the name,
+    the file name and the content of each, in their order, behind a mark.
+
+    A client chooses the boundary anew for every request, and the envelope around the parts is its doing too: neither
+    is hashed, so two identical uploads are one request. The parts are hashed as the route reads them; another file
+    content, file name or form field is another request. A body that does not parse is hashed as it is (the route
+    refuses it in front of any transaction)."""
+    parts = multipart_parts(content_type, body)
+    if parts is None:
+        return body
+    return _sized(b"multipart/form-data") + b"".join(_sized(item) for part in parts for item in part)
 
 
 @dataclass
