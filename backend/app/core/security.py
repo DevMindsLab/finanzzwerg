@@ -31,7 +31,9 @@ def create_access_token(user_id: int) -> str:
 def decode_access_token(token: str) -> int | None:
     """Return user_id from a valid token, or None if invalid/expired."""
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        # `require` refuses tokens without expiry: the app always issues one, so a
+        # token that never expires is not a session it created.
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM], options={"require": ["exp", "sub"]})
         sub = payload.get("sub")
         return int(sub) if sub is not None else None
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, ValueError):

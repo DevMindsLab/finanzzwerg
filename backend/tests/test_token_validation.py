@@ -59,3 +59,15 @@ def test_malformed_token_is_401(client):
 
     assert response.status_code == 401
     assert response.json()["detail"] == "Invalid or expired token."
+
+
+def test_token_without_expiry_is_401(client, make_user):
+    # Even when signed with the real key, a token that never expires is refused:
+    # the app always issues an expiry, so a missing one is not a session it made.
+    make_user()
+    token = _hs256_token({"sub": "1"}, settings.SECRET_KEY)
+
+    response = _me(client, token)
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or expired token."
