@@ -9,6 +9,7 @@ import BudgetPage from "@/pages/BudgetPage";
 import RulesPage from "@/pages/RulesPage";
 import CategoriesPage from "@/pages/CategoriesPage";
 import ImportPage from "@/pages/ImportPage";
+import ApiTokensPage from "@/pages/ApiTokensPage";
 import LoginPage from "@/pages/LoginPage";
 import RegisterPage from "@/pages/RegisterPage";
 
@@ -36,6 +37,7 @@ function AppRoutes() {
         <Route path="rules" element={<RulesPage />} />
         <Route path="categories" element={<CategoriesPage />} />
         <Route path="import" element={<ImportPage />} />
+        <Route path="api-tokens" element={<ApiTokensPage />} />
       </Route>
       <Route path="*" element={<Navigate to={user ? "/dashboard" : "/login"} replace />} />
     </Routes>

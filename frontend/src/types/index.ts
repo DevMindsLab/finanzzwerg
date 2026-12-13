@@ -56,6 +56,31 @@ export interface Transaction {
   updated_at: string;
 }
 
+// ── API tokens ────────────────────────────────────────────────────────────────
+
+export interface ApiToken {
+  id: number;
+  name: string;
+  prefix: string;
+  scopes: string[];
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface ApiTokenCreate {
+  name: string;
+  scopes: string[];
+  expires_in_days: number | null;
+  password: string;
+}
+
+/** Response of POST /tokens/ — carries the secret exactly once. Never persist it. */
+export interface ApiTokenCreated extends ApiToken {
+  token: string;
+}
+
 export interface TransactionListResponse {
   items: Transaction[];
   total: number;
