@@ -6,10 +6,10 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import String, insert, select
+from sqlalchemy import String, event, insert, select
 
 from agent_helpers import REQUEST_ID, agent
-from app.database import SessionLocal
+from app.database import SessionLocal, engine
 from app.models import AuditLog, Budget, Category, CSVPreset, Rule, Transaction
 from app.services import agent_writes
 from helpers import API, auth, create_category, upload_csv
@@ -885,6 +885,129 @@ def test_undo_since_locks_the_token_rows_in_ascending_order(client, make_user, d
     # The two tokens, in ascending order, in the parameters of that statement.
     lock_call = next(c for c in recorded if "FROM api_tokens" in c[0] and "FOR UPDATE" in c[0])
     assert list(lock_call[1].values()) == sorted([first_agent.token.id, second_agent.token.id])
+
+
+# ── The listing ──────────────────────────────────────────────────────────────
+
+
+def test_the_listing_names_undone_and_undoable(client, make_user, db):
+    """Every entry carries the two booleans. undoable: an agent row of an action that has an inverse, also after
+    the unit was undone; undone: the unit was undone. A user's rows, import.start and audit.undo never are."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    assert client.post(f"{API}/tokens/", headers=auth(jwt), json={"name": "cli", "scopes": ["read"], "password": PASSWORD}).status_code == 201
+    txn, kiosk, entry = categorized_pair(client, jwt, db, writer)
+    upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]], headers=writer.headers)
+    start = entry_by_action(db, writer.token.id, "import.start")
+
+    entries = {e["id"]: e for e in listing(client, jwt)}
+
+    assert entries[entry.id]["undone"] is False and entries[entry.id]["undoable"] is True
+    assert entries[start.id]["undoable"] is False and entries[start.id]["undone"] is False
+    own = next(e for e in entries.values() if e["action"] == "token.create")
+    assert own["undoable"] is False and own["undone"] is False
+    assert all(isinstance(e["undone"], bool) and isinstance(e["undoable"], bool) for e in entries.values())
+
+    assert undo(client, jwt, entry.id).status_code == 200
+
+    entries = {e["id"]: e for e in listing(client, jwt)}
+    assert entries[entry.id]["undone"] is True and entries[entry.id]["undoable"] is True
+    marked = next(e for e in entries.values() if e["action"] == "audit.undo")
+    assert marked["undoable"] is False and marked["undone"] is False
+
+
+def test_the_services_undoable_actions_are_the_contracts_list():
+    """The listing's undoable is judged per action; the service's set is exactly the contract's: every agent action
+    but import.start, and never audit.undo (a drift between the two lists fails here)."""
+    from app.services.undo_service import UNDOABLE_ACTIONS as service
+
+    assert service == UNDOABLE_ACTIONS
+    assert "import.start" not in service and "audit.undo" not in service
+    assert len(service) == 16
+
+
+def test_the_listing_runs_no_query_per_row(client, make_user, db):
+    """undone and undoable come from the loaded columns: a page of many entries is one query, not one per row."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    for day in ("2026-01-05", "2026-01-06", "2026-01-07"):
+        manual(client, jwt, date=day, description=f"coffee {day}")
+    food = create_category(client, jwt, "Kiosk")
+    assert client.post(f"{TXNS}/bulk-categorize", headers=writer.headers, json={"transaction_ids": [t["id"] for t in client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"]], "category_id": food["id"]}).status_code == 200
+    assert undo(client, jwt, agent_rows(db, writer.token.id)[0].id).status_code == 200
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(" ".join(statement.split()))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        entries = listing(client, jwt)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert len(entries) == 4 and sum(e["undoable"] for e in entries) == 3 and sum(e["undone"] for e in entries) == 3
+    on_audit = [s for s in statements if "FROM audit_log" in s]
+    assert len(on_audit) == 1, on_audit
+
+
+# ── The OpenAPI document ─────────────────────────────────────────────────────
+
+
+def _operations() -> dict[tuple[str, str], dict]:
+    from app.main import app
+
+    return {
+        (method.upper(), path): operation
+        for path, item in app.openapi()["paths"].items()
+        for method, operation in item.items()
+        if method in {"get", "post", "put", "patch", "delete"}
+    }
+
+
+def test_the_document_names_both_undo_operations():
+    operations = _operations()
+    one = operations[("POST", "/api/v1/audit/{entry_id}/undo")]
+    many = operations[("POST", "/api/v1/audit/undo-since")]
+
+    assert one["operationId"] == "audit_undo" and one["summary"] == "Undo what one agent request did, as a whole"
+    assert many["operationId"] == "audit_undo_since"
+    assert many["summary"] == "Undo every agent request from one audit entry on, newest first"
+    assert [p["name"] for p in one["parameters"]] == ["entry_id"]
+    assert one["parameters"][0]["in"] == "path" and one["parameters"][0]["required"] is True
+    assert one["parameters"][0]["schema"]["type"] == "integer"
+    assert "requestBody" not in one  # no body
+
+
+def test_the_document_declares_what_the_undo_routes_answer_and_take():
+    operations = _operations()
+    for key in (("POST", "/api/v1/audit/{entry_id}/undo"), ("POST", "/api/v1/audit/undo-since")):
+        schema = operations[key]["responses"]["200"]["content"]["application/json"]["schema"]
+        assert schema == {"$ref": "#/components/schemas/UndoResult"}, schema
+    body = operations[("POST", "/api/v1/audit/undo-since")]["requestBody"]
+    assert body["required"] is True
+    schema = body["content"]["application/json"]["schema"]
+    assert schema["$ref"].endswith("/UndoSinceRequest")
+    assert list(app_components()["UndoResult"]["properties"]) == ["undone", "skipped"]
+    assert all(app_components()["UndoResult"]["properties"][k]["type"] == "integer" for k in ("undone", "skipped"))
+    assert list(app_components()["UndoSinceRequest"]["properties"]) == ["audit_id"]
+    assert app_components()["UndoSinceRequest"]["required"] == ["audit_id"]
+    audit_id = app_components()["UndoSinceRequest"]["properties"]["audit_id"]
+    integer_branches = [branch for branch in audit_id.get("anyOf", [audit_id]) if branch.get("type") == "integer"]
+    assert len(integer_branches) == 1 and integer_branches[0]["minimum"] == 1  # 1.0 in the document: a number
+
+
+def app_components() -> dict:
+    from app.main import app
+
+    return app.openapi()["components"]["schemas"]
+
+
+def test_the_document_declares_the_two_listing_booleans():
+    properties = app_components()["AuditEntryResponse"]["properties"]
+    assert properties["undone"] == {"type": "boolean", "title": "Undone"}
+    assert properties["undoable"] == {"type": "boolean", "title": "Undoable"}
+    assert {"undone", "undoable"} <= set(app_components()["AuditEntryResponse"]["required"])
 
 
 # ── Concurrency ───────────────────────────────────────────────────────────────
