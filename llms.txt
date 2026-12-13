@@ -4,8 +4,8 @@
 
 API base path: /api/v1 — OpenAPI document: /api/openapi.json — Swagger UI: /api/docs
 
-Authentication: every authenticated request sends an `Authorization: Bearer …` header with either the session JWT from POST /api/v1/auth/login (browsers, scripts acting as the user) or an agent token (`fzw_…`, created under POST /api/v1/tokens/); in milestone M1 an agent token can only read.
+Authentication: every authenticated request sends an `Authorization: Bearer <token>` header with either the session JWT from POST /api/v1/auth/login (browsers, scripts acting as the user) or an agent token (`fzw_…`, created under POST /api/v1/tokens/). Since milestone M2 an agent token reads everything and writes within its scopes (`read` and five `write:*` scopes for transactions, rules, categories, budgets and imports), held to per-token limits and a rate limit, and every change it makes is audited and can be undone by the user; a write may carry an `Idempotency-Key` so that a retry is made exactly once. The `propose` scope follows with milestone M3.
 
 ## Docs
 
-- [Agent API guide](docs/agent-api.md): tokens, scopes, conventions, rule semantics, imports, errors and audit log — what the OpenAPI document does not say.
+- [Agent API guide](docs/agent-api.md): tokens, scopes, limits, rate limit, conventions, rule semantics, imports, errors, audit log, undo and idempotency keys — what the OpenAPI document does not say.
