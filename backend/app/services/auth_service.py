@@ -1,6 +1,7 @@
 from sqlalchemy.orm import Session
 
 from app.core.security import hash_password, verify_password
+from app.models.api_token import ApiToken
 from app.models.user import User
 from app.schemas.auth import UserProfileUpdate, UserRegister
 
@@ -56,6 +57,11 @@ class AuthService:
         from app.models.csv_preset import CSVPreset
         from app.models.category import Category
 
+        # The token rows first, explicitly: in the lock order of an agent write (agent_writes.lock_token), which
+        # holds its token's row while it writes data rows. A deletion that took the data rows first and reached
+        # the tokens last (by the user's cascade) waited for such a write while the write waited for the data
+        # rows it had locked: a deadlock, which the database resolves by aborting one of the two.
+        db.query(ApiToken).filter(ApiToken.user_id == user.id).delete()
         # Delete in FK-safe order: dependents before categories, categories before user
         db.query(Transaction).filter(Transaction.user_id == user.id).delete()
         db.query(Rule).filter(Rule.user_id == user.id).delete()

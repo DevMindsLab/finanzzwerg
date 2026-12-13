@@ -1,12 +1,14 @@
 import os
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser
+from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
 from app.config import settings
 from app.models.user import User
 from app.schemas.import_job import CSVProfile, ImportJobResponse
+from app.services.agent_writes import agent_token, agent_transaction, audit_rows
+from app.services.limits_service import check_daily_writes
 from app.services.import_service import import_service
 
 router = APIRouter()
@@ -44,6 +46,9 @@ def get_import_job(job_id: int, db: Session = DB, current_user: User = CurrentUs
     return job
 
 
+# A plain def, not async: FastAPI runs it in the threadpool, so its synchronous database work — the wait for the
+# acting token's row lock included (agent_writes) — stays off the event loop. As an async endpoint it froze every
+# request of every user for as long as another write of the token held the lock.
 @router.post(
     "/upload",
     response_model=ImportJobResponse,
@@ -51,7 +56,7 @@ def get_import_job(job_id: int, db: Session = DB, current_user: User = CurrentUs
     summary="Upload a CSV file and start an import job",
     operation_id="imports_upload",
 )
-async def upload_csv(
+def upload_csv(
     request: Request,
     file: UploadFile,
     background_tasks: BackgroundTasks,
@@ -69,7 +74,7 @@ async def upload_csv(
     description_join: str = " | ",
     negate_amount: bool = False,
     db: Session = DB,
-    current_user: User = CurrentUser,
+    ctx: AuthContext = Depends(get_auth_context),
 ):
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(
@@ -90,7 +95,7 @@ async def upload_csv(
 
     chunks: list[bytes] = []
     received = 0
-    while chunk := await file.read(_READ_CHUNK_SIZE):
+    while chunk := file.file.read(_READ_CHUNK_SIZE):  # the spooled file, read synchronously like the rest of the endpoint
         received += len(chunk)
         if received > max_bytes:
             raise HTTPException(
@@ -119,7 +124,14 @@ async def upload_csv(
     # Only the file's name, for either separator: the browser may send a full path.
     # Cut to what import_jobs.filename holds (255 characters).
     file_name = os.path.basename(file.filename.replace("\\", "/"))[:255]
-    job = import_service.create_job(db, file_name, profile, current_user.id)
+    if ctx.actor == "user":
+        job = import_service.create_job(db, file_name, profile, ctx.user.id)
+    else:
+        # Only the start is the agent's write; the job itself runs later, on its own.
+        with agent_transaction(db, ctx) as session:
+            check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
+            job = import_service.create_job(session, file_name, profile, ctx.user.id)
+            audit_rows(session, ctx, request, "import.start", "import_job", [(job.id, None, {"filename": file_name})])
     background_tasks.add_task(_run_import, job.id, content)
     return job
 

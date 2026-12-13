@@ -1,12 +1,41 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser
+from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
+from app.models.category import Category
 from app.models.user import User
 from app.schemas.category import CategoryCreate, CategoryResponse, CategoryUpdate
+from app.services.agent_writes import (
+    agent_token,
+    agent_transaction,
+    audit_rows,
+    capture_budget,
+    capture_category,
+    capture_rule,
+    capture_transaction,
+)
+from app.services.budget_service import budget_service
+from app.services.limits_service import check_daily_writes, check_delete
 from app.services.category_service import category_service
+from app.services.rule_service import rule_service
+from app.services.transaction_service import transaction_service
 
 router = APIRouter()
+
+
+def _deletable_category(db: Session, category_id: int, user_id: int) -> Category:
+    """The user's category if it can be deleted at all: 404 when there is none, 400 for a default one. An agent's
+    request calls this inside its transaction (agent_writes): the row it gets is the one committed when the write is
+    serialized, not one read before the request waited for the lock."""
+    cat = category_service.get_by_id(db, category_id, user_id)
+    if not cat:
+        raise HTTPException(status_code=404, detail="Category not found.")
+    if cat.is_default:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Default categories cannot be deleted.",
+        )
+    return cat
 
 
 @router.get(
@@ -32,13 +61,24 @@ def list_categories(db: Session = DB, current_user: User = CurrentUser):
     summary="Create a category",
     operation_id="categories_create",
 )
-def create_category(data: CategoryCreate, db: Session = DB, current_user: User = CurrentUser):
-    if category_service.get_by_name(db, data.name, current_user.id):
+def create_category(
+    data: CategoryCreate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    if category_service.get_by_name(db, data.name, ctx.user.id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Category '{data.name}' already exists.",
         )
-    return category_service.create(db, data, current_user.id)
+    if ctx.actor == "user":
+        return category_service.create(db, data, ctx.user.id)
+    with agent_transaction(db, ctx) as session:
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
+        cat = category_service.create(session, data, ctx.user.id)
+        audit_rows(session, ctx, request, "category.create", "category", [(cat.id, None, capture_category(cat))])
+    return cat
 
 
 @router.get(
@@ -62,15 +102,33 @@ def get_category(category_id: int, db: Session = DB, current_user: User = Curren
     summary="Update a category",
     operation_id="categories_update",
 )
-def update_category(category_id: int, data: CategoryUpdate, db: Session = DB, current_user: User = CurrentUser):
+def update_category(
+    category_id: int,
+    data: CategoryUpdate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
     if data.name:
-        existing = category_service.get_by_name(db, data.name, current_user.id)
+        existing = category_service.get_by_name(db, data.name, ctx.user.id)
         if existing and existing.id != category_id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Category '{data.name}' already exists.",
             )
-    cat = category_service.update(db, category_id, data, current_user.id)
+    if ctx.actor == "user":
+        cat = category_service.update(db, category_id, data, ctx.user.id)
+    else:
+        with agent_transaction(db, ctx) as session:
+            cat = category_service.get_by_id(session, category_id, ctx.user.id)
+            if cat is not None:
+                check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
+                before = capture_category(cat)
+                cat = category_service.update(session, category_id, data, ctx.user.id)
+                after = capture_category(cat)
+                # Nothing changed, so there is nothing to record.
+                if after != before:
+                    audit_rows(session, ctx, request, "category.update", "category", [(category_id, before, after)])
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found.")
     return cat
@@ -82,13 +140,32 @@ def update_category(category_id: int, data: CategoryUpdate, db: Session = DB, cu
     summary="Delete a category",
     operation_id="categories_delete",
 )
-def delete_category(category_id: int, db: Session = DB, current_user: User = CurrentUser):
-    cat = category_service.get_by_id(db, category_id, current_user.id)
-    if not cat:
-        raise HTTPException(status_code=404, detail="Category not found.")
-    if cat.is_default:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Default categories cannot be deleted.",
-        )
-    category_service.delete(db, category_id, current_user.id)
+def delete_category(category_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
+    if ctx.actor == "user":
+        _deletable_category(db, category_id, ctx.user.id)
+        category_service.delete(db, category_id, ctx.user.id)
+        return
+    # The delete reaches further than the category: its transactions go back to
+    # the inbox, and the database removes its rules and its budget. Each of those
+    # rows gets its own entry, next to the category's, so an undo can restore them.
+    with agent_transaction(db, ctx) as session:
+        cat = _deletable_category(session, category_id, ctx.user.id)
+        token = agent_token(session, ctx)
+        check_delete(token)
+        before = capture_category(cat)
+        unlinked = [(t.id, capture_transaction(t)) for t in category_service.get_transactions(session, category_id, ctx.user.id)]
+        removed = [(r.id, capture_rule(r)) for r in rule_service.get_by_category(session, category_id, ctx.user.id)]
+        budget = budget_service.get_by_category(session, category_id, ctx.user.id)
+        removed_budgets = [(budget.id, capture_budget(budget))] if budget is not None else []
+        check_daily_writes(session, ctx.token_id, token, 1 + len(unlinked) + len(removed) + len(removed_budgets))
+        # The category was looked up under the lock; the user can still delete it in between, here. A delete that
+        # deleted nothing is the 404 of a missing row, and writes no entry (the transaction rolls back).
+        if not category_service.delete(session, category_id, ctx.user.id):
+            raise HTTPException(status_code=404, detail="Category not found.")
+        # The service's bulk UPDATE bypasses the identity map: expire and read the rows fresh.
+        session.expire_all()
+        after = {t.id: capture_transaction(t) for t in transaction_service.get_by_ids(session, [i for i, _ in unlinked], ctx.user.id)}
+        audit_rows(session, ctx, request, "category.delete", "category", [(category_id, before, None)])
+        audit_rows(session, ctx, request, "transaction.update", "transaction", [(i, b, after[i]) for i, b in unlinked])
+        audit_rows(session, ctx, request, "rule.delete", "rule", [(i, b, None) for i, b in removed])
+        audit_rows(session, ctx, request, "budget.delete", "budget", [(i, b, None) for i, b in removed_budgets])

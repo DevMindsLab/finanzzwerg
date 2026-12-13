@@ -17,11 +17,11 @@ def create_category(client, token: str, name: str) -> dict:
     return r.json()
 
 
-def upload_csv(client, token: str, rows: list[list[str]], filename: str = "export.csv") -> dict:
+def upload_csv(client, token: str, rows: list[list[str]], filename: str = "export.csv", headers: dict | None = None) -> dict:
     """Upload a CSV with the default profile (date, amount, description) and return the finished job.
 
     TestClient executes background tasks before the POST returns, so the job is in
-    its final state here.
+    its final state here. `headers` replaces the default Authorization-only headers.
     """
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -29,7 +29,7 @@ def upload_csv(client, token: str, rows: list[list[str]], filename: str = "expor
     writer.writerows(rows)
     r = client.post(
         f"{API}/imports/upload",
-        headers=auth(token),
+        headers=headers or auth(token),
         files={"file": (filename, buf.getvalue().encode(), "text/csv")},
     )
     assert r.status_code == 202, r.text

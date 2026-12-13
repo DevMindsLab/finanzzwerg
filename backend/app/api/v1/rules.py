@@ -1,9 +1,11 @@
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser, require_owned_category
+from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context, require_owned_category
 from app.models.user import User
 from app.schemas.rule import ApplyMode, RuleApplyResult, RuleCreate, RuleResponse, RuleUpdate
+from app.services.agent_writes import RuleApplyAudit, agent_token, agent_transaction, audit_rows, capture_rule
+from app.services.limits_service import check_daily_writes, check_delete
 from app.services.rule_service import rule_service
 
 router = APIRouter()
@@ -14,10 +16,10 @@ APPLY_MODE_DOC = (
 )
 
 
-def _apply_rules(db: Session, user_id: int, apply_mode: ApplyMode) -> int:
+def _apply_rules(db: Session, user_id: int, apply_mode: ApplyMode, before_change: RuleApplyAudit | None = None) -> int:
     if apply_mode == "all":
-        return rule_service.reapply_all_rules(db, user_id)
-    return rule_service.apply_rules_to_transactions(db, user_id)
+        return rule_service.reapply_all_rules(db, user_id, before_change=before_change)
+    return rule_service.apply_rules_to_transactions(db, user_id, before_change=before_change)
 
 
 @router.get("/", response_model=list[RuleResponse], summary="List the user's rules", operation_id="rules_list")
@@ -38,19 +40,36 @@ def list_rules(
 )
 def create_rule(
     data: RuleCreate,
+    request: Request,
     apply_mode: ApplyMode = Query(default="inbox", description=APPLY_MODE_DOC),
     db: Session = DB,
-    current_user: User = CurrentUser,
+    ctx: AuthContext = Depends(get_auth_context),
 ):
-    require_owned_category(db, data.category_id, current_user.id)
-    try:
-        rule = rule_service.create(db, data, current_user.id)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
-        ) from exc
-    _apply_rules(db, current_user.id, apply_mode)
+    require_owned_category(db, data.category_id, ctx.user.id)
+    if ctx.actor == "user":
+        try:
+            rule = rule_service.create(db, data, ctx.user.id)
+        except ValueError as exc:
+            raise _unusable_pattern(exc)
+        _apply_rules(db, ctx.user.id, apply_mode)
+        return rule
+    # Agents: the rule, the transactions the apply changes and their audit rows are one transaction.
+    with agent_transaction(db, ctx) as session:
+        try:
+            rule = rule_service.create(session, data, ctx.user.id)
+        except ValueError as exc:
+            raise _unusable_pattern(exc)
+        applied = RuleApplyAudit()
+        _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
+        # How far the apply reaches is known only now; still inside the transaction, before the commit.
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1 + len(applied.changes))
+        audit_rows(session, ctx, request, "rule.create", "rule", [(rule.id, None, capture_rule(rule))])
+        audit_rows(session, ctx, request, "transaction.categorize", "transaction", applied.rows())
     return rule
+
+
+def _unusable_pattern(exc: ValueError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
 
 
 @router.get("/{rule_id}", response_model=RuleResponse, summary="Get one rule", operation_id="rules_get")
@@ -65,19 +84,39 @@ def get_rule(rule_id: int, db: Session = DB, current_user: User = CurrentUser):
 def update_rule(
     rule_id: int,
     data: RuleUpdate,
+    request: Request,
     apply_mode: ApplyMode = Query(default="inbox", description=APPLY_MODE_DOC),
     db: Session = DB,
-    current_user: User = CurrentUser,
+    ctx: AuthContext = Depends(get_auth_context),
 ):
     if "category_id" in data.model_fields_set and data.category_id is not None:
-        require_owned_category(db, data.category_id, current_user.id)
-    try:
-        rule = rule_service.update(db, rule_id, data, current_user.id)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
-    if not rule:
-        raise HTTPException(status_code=404, detail="Rule not found.")
-    _apply_rules(db, current_user.id, apply_mode)
+        require_owned_category(db, data.category_id, ctx.user.id)
+    if ctx.actor == "user":
+        try:
+            rule = rule_service.update(db, rule_id, data, ctx.user.id)
+        except ValueError as exc:
+            raise _unusable_pattern(exc)
+        if not rule:
+            raise HTTPException(status_code=404, detail="Rule not found.")
+        _apply_rules(db, ctx.user.id, apply_mode)
+        return rule
+    with agent_transaction(db, ctx) as session:
+        rule = rule_service.get_by_id(session, rule_id, ctx.user.id)
+        if not rule:
+            raise HTTPException(status_code=404, detail="Rule not found.")
+        before = capture_rule(rule)
+        try:
+            rule = rule_service.update(session, rule_id, data, ctx.user.id)
+        except ValueError as exc:
+            raise _unusable_pattern(exc)
+        after = capture_rule(rule)
+        # An unchanged rule has no row of its own; what its re-apply changes still does.
+        rule_rows = [(rule_id, before, after)] if after != before else []
+        applied = RuleApplyAudit()
+        _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), len(rule_rows) + len(applied.changes))
+        audit_rows(session, ctx, request, "rule.update", "rule", rule_rows)
+        audit_rows(session, ctx, request, "transaction.categorize", "transaction", applied.rows())
     return rule
 
 
@@ -87,8 +126,21 @@ def update_rule(
     summary="Delete a rule",
     operation_id="rules_delete",
 )
-def delete_rule(rule_id: int, db: Session = DB, current_user: User = CurrentUser):
-    if not rule_service.delete(db, rule_id, current_user.id):
+def delete_rule(rule_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
+    if ctx.actor == "user":
+        deleted = rule_service.delete(db, rule_id, ctx.user.id)
+    else:
+        with agent_transaction(db, ctx) as session:
+            rule = rule_service.get_by_id(session, rule_id, ctx.user.id)
+            deleted = rule is not None
+            if deleted:
+                token = agent_token(session, ctx)
+                check_delete(token)
+                check_daily_writes(session, ctx.token_id, token, 1)
+                before = capture_rule(rule)
+                rule_service.delete(session, rule_id, ctx.user.id)
+                audit_rows(session, ctx, request, "rule.delete", "rule", [(rule_id, before, None)])
+    if not deleted:
         raise HTTPException(status_code=404, detail="Rule not found.")
 
 
@@ -99,9 +151,16 @@ def delete_rule(rule_id: int, db: Session = DB, current_user: User = CurrentUser
     operation_id="rules_apply",
 )
 def apply_rules(
+    request: Request,
     apply_mode: ApplyMode = Query(default="inbox", description=APPLY_MODE_DOC),
     db: Session = DB,
-    current_user: User = CurrentUser,
+    ctx: AuthContext = Depends(get_auth_context),
 ):
-    count = _apply_rules(db, current_user.id, apply_mode)
+    if ctx.actor == "user":
+        return {"categorized": _apply_rules(db, ctx.user.id, apply_mode)}
+    with agent_transaction(db, ctx) as session:
+        applied = RuleApplyAudit()
+        count = _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), len(applied.changes))
+        audit_rows(session, ctx, request, "transaction.categorize", "transaction", applied.rows())
     return {"categorized": count}

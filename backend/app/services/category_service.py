@@ -70,5 +70,14 @@ class CategoryService:
         )
         return result or 0
 
+    def get_transactions(self, db: Session, category_id: int, user_id: int) -> list[Transaction]:
+        """The user's transactions linked to the category, by id (what a delete unlinks)."""
+        return (
+            db.query(Transaction)
+            .filter(Transaction.category_id == category_id, Transaction.user_id == user_id)
+            .order_by(Transaction.id)
+            .all()
+        )
+
 
 category_service = CategoryService()

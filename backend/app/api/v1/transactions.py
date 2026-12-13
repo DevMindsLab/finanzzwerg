@@ -5,12 +5,12 @@ import json
 from datetime import date
 from decimal import Decimal
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.orm import Session, joinedload
 
-from app.api.deps import DB, CurrentUser, require_owned_category
+from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context, require_owned_category
 from app.models.transaction import Transaction, TransactionStatus
 from app.models.user import User
 from app.schemas.rule import RuleCreate
@@ -26,6 +26,8 @@ from app.schemas.transaction import (
     TransactionResponseWithRaw,
     TransactionUpdate,
 )
+from app.services.agent_writes import agent_token, agent_transaction, audit_rows, capture_rule, capture_transaction
+from app.services.limits_service import check_bulk, check_daily_writes, check_delete
 from app.services.rule_service import rule_service
 from app.services.transaction_service import transaction_service
 
@@ -118,10 +120,22 @@ def list_transactions(
     summary="Create a transaction by hand",
     operation_id="transactions_create",
 )
-def create_transaction(data: TransactionManualCreate, db: Session = DB, current_user: User = CurrentUser):
+def create_transaction(
+    data: TransactionManualCreate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
     if data.category_id is not None:
-        require_owned_category(db, data.category_id, current_user.id)
-    return transaction_service.create_manual(db, data, current_user.id)
+        require_owned_category(db, data.category_id, ctx.user.id)
+    if ctx.actor == "user":
+        return transaction_service.create_manual(db, data, ctx.user.id)
+    # Agents: the transaction and its audit entry are one transaction (agent_writes).
+    with agent_transaction(db, ctx) as session:
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
+        txn = transaction_service.create_manual(session, data, ctx.user.id)
+        audit_rows(session, ctx, request, "transaction.create", "transaction", [(txn.id, None, capture_transaction(txn))])
+    return txn
 
 
 @router.get(
@@ -254,10 +268,28 @@ def get_transaction(txn_id: int, db: Session = DB, current_user: User = CurrentU
     summary="Update a transaction",
     operation_id="transactions_update",
 )
-def update_transaction(txn_id: int, data: TransactionUpdate, db: Session = DB, current_user: User = CurrentUser):
+def update_transaction(
+    txn_id: int,
+    data: TransactionUpdate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
     if "category_id" in data.model_fields_set and data.category_id is not None:
-        require_owned_category(db, data.category_id, current_user.id)
-    txn = transaction_service.update(db, txn_id, data, current_user.id)
+        require_owned_category(db, data.category_id, ctx.user.id)
+    if ctx.actor == "user":
+        txn = transaction_service.update(db, txn_id, data, ctx.user.id)
+    else:
+        with agent_transaction(db, ctx) as session:
+            txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
+            if txn is not None:
+                check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
+                before = capture_transaction(txn)
+                txn = transaction_service.update(session, txn_id, data, ctx.user.id)
+                after = capture_transaction(txn)
+                # Nothing changed, so there is nothing to record (as with a categorize).
+                if after != before:
+                    audit_rows(session, ctx, request, "transaction.update", "transaction", [(txn_id, before, after)])
     if not txn:
         raise HTTPException(status_code=404, detail="Transaction not found.")
     return txn
@@ -293,16 +325,38 @@ def _auto_rule(data: TransactionCategorize) -> RuleCreate | None:
     summary="Categorize a transaction, optionally with a new rule",
     operation_id="transactions_categorize",
 )
-def categorize_transaction(txn_id: int, data: TransactionCategorize, db: Session = DB, current_user: User = CurrentUser):
-    require_owned_category(db, data.category_id, current_user.id)
+def categorize_transaction(
+    txn_id: int,
+    data: TransactionCategorize,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    require_owned_category(db, data.category_id, ctx.user.id)
     # The rule is validated first: an unusable pattern must leave the
     # transaction uncategorized instead of half-applying the request.
     rule_create = _auto_rule(data)
-    txn = transaction_service.categorize(db, txn_id, data, current_user.id)
-    if not txn:
-        raise HTTPException(status_code=404, detail="Transaction not found.")
-    if rule_create is not None:
-        rule_service.create(db, rule_create, current_user.id)
+    if ctx.actor == "user":
+        txn = transaction_service.categorize(db, txn_id, data, ctx.user.id)
+        if not txn:
+            raise HTTPException(status_code=404, detail="Transaction not found.")
+        if rule_create is not None:
+            rule_service.create(db, rule_create, ctx.user.id)
+        return txn
+    with agent_transaction(db, ctx) as session:
+        txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
+        if not txn:
+            raise HTTPException(status_code=404, detail="Transaction not found.")
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1 + (rule_create is not None))
+        before = capture_transaction(txn)
+        txn = transaction_service.categorize(session, txn_id, data, ctx.user.id)
+        after = capture_transaction(txn)
+        # Already in that category and status: nothing changed, so there is nothing to record.
+        if after != before:
+            audit_rows(session, ctx, request, "transaction.categorize", "transaction", [(txn_id, before, after)])
+        if rule_create is not None:
+            rule = rule_service.create(session, rule_create, ctx.user.id)
+            audit_rows(session, ctx, request, "rule.create", "rule", [(rule.id, None, capture_rule(rule))])
     return txn
 
 
@@ -312,9 +366,30 @@ def categorize_transaction(txn_id: int, data: TransactionCategorize, db: Session
     summary="Categorize several transactions at once",
     operation_id="transactions_bulk_categorize",
 )
-def bulk_categorize(data: BulkCategorize, db: Session = DB, current_user: User = CurrentUser):
-    require_owned_category(db, data.category_id, current_user.id)
-    updated = transaction_service.bulk_categorize(db, data, current_user.id)
+def bulk_categorize(
+    data: BulkCategorize,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    require_owned_category(db, data.category_id, ctx.user.id)
+    if ctx.actor == "user":
+        return {"updated": transaction_service.bulk_categorize(db, data, ctx.user.id)}
+    with agent_transaction(db, ctx) as session:
+        # The bulk UPDATE bypasses the identity map, so the rows are read before
+        # and (expired, fresh) after it for the audit entries.
+        token = agent_token(session, ctx)
+        check_bulk(token, len(data.transaction_ids))
+        owned = transaction_service.get_by_ids(session, data.transaction_ids, ctx.user.id)
+        # Conservative: every owned id may change. The rows are written only for those that do.
+        check_daily_writes(session, ctx.token_id, token, len(owned))
+        before = [(t.id, capture_transaction(t)) for t in owned]
+        updated = transaction_service.bulk_categorize(session, data, ctx.user.id)
+        session.expire_all()
+        after = {t.id: capture_transaction(t) for t in transaction_service.get_by_ids(session, data.transaction_ids, ctx.user.id)}
+        audit_rows(
+            session, ctx, request, "transaction.categorize", "transaction", [(i, b, after[i]) for i, b in before if after[i] != b]
+        )
     return {"updated": updated}
 
 
@@ -324,6 +399,19 @@ def bulk_categorize(data: BulkCategorize, db: Session = DB, current_user: User =
     summary="Delete a transaction",
     operation_id="transactions_delete",
 )
-def delete_transaction(txn_id: int, db: Session = DB, current_user: User = CurrentUser):
-    if not transaction_service.delete(db, txn_id, current_user.id):
+def delete_transaction(txn_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
+    if ctx.actor == "user":
+        deleted = transaction_service.delete(db, txn_id, ctx.user.id)
+    else:
+        with agent_transaction(db, ctx) as session:
+            txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
+            deleted = txn is not None
+            if deleted:
+                token = agent_token(session, ctx)
+                check_delete(token)
+                check_daily_writes(session, ctx.token_id, token, 1)
+                before = capture_transaction(txn)
+                transaction_service.delete(session, txn_id, ctx.user.id)
+                audit_rows(session, ctx, request, "transaction.delete", "transaction", [(txn_id, before, None)])
+    if not deleted:
         raise HTTPException(status_code=404, detail="Transaction not found.")

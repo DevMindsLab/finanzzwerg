@@ -146,6 +146,12 @@ class TransactionService:
             .first()
         )
 
+    def get_by_ids(self, db: Session, txn_ids: list[int], user_id: int) -> list[Transaction]:
+        """The user's transactions among `txn_ids`, by id; others are skipped."""
+        if not txn_ids:
+            return []
+        return db.query(Transaction).filter(Transaction.id.in_(txn_ids), Transaction.user_id == user_id).order_by(Transaction.id).all()
+
     def create(self, db: Session, data: TransactionCreate) -> Transaction:
         txn = Transaction(**data.model_dump())
         db.add(txn)
