@@ -106,6 +106,9 @@ function TokenCreateForm({
       expires_in_days: lifetime.days,
       password: form.password,
     });
+    // The password is handed over once and leaves the form state immediately; on a
+    // server-side error it has to be typed again instead of lingering in the field.
+    setForm((f) => ({ ...f, password: "" }));
   };
 
   return (
@@ -266,14 +269,28 @@ export default function ApiTokensPage() {
     queryFn: listTokens,
   });
 
-  const createMutation = useMutation({
-    mutationFn: createToken,
-    onSuccess: (data) => {
+  // Token creation deliberately bypasses useMutation: TanStack keeps a finished
+  // mutation (including its variables, i.e. the password) in the mutation cache
+  // until it is garbage-collected. A plain async handler holds the password only in
+  // the request closure, which is gone as soon as the request has returned; pending
+  // and error live in local state that is reset with the dialog.
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const handleCreate = async (payload: ApiTokenCreate) => {
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const data = await createToken(payload);
       qc.invalidateQueries({ queryKey: ["tokens"] });
       setShowCreate(false);
       setCreated(data);
-    },
-  });
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreating(false);
+    }
+  };
 
   const revokeMutation = useMutation({
     mutationFn: revokeToken,
@@ -281,15 +298,12 @@ export default function ApiTokensPage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
-  // Drop the secret and the password held in the mutation variables.
-  const closeReveal = () => {
-    setCreated(null);
-    createMutation.reset();
-  };
+  // Drop the secret.
+  const closeReveal = () => setCreated(null);
 
   const closeCreate = () => {
     setShowCreate(false);
-    createMutation.reset();
+    setCreateError(null);
   };
 
   const statusLabels: Record<TokenStatus, string> = {
@@ -411,9 +425,9 @@ export default function ApiTokensPage() {
       >
         {showCreate && (
           <TokenCreateForm
-            loading={createMutation.isPending}
-            error={createMutation.error?.message ?? null}
-            onSubmit={(payload) => createMutation.mutate(payload)}
+            loading={creating}
+            error={createError}
+            onSubmit={(payload) => { void handleCreate(payload); }}
           />
         )}
       </Modal>
