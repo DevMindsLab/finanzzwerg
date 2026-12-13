@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.errors import RequestIdMiddleware
 from app.api.v1 import auth, budgets, categories, dashboard, imports, presets, rules, transactions
 from app.config import settings
 
@@ -30,6 +31,9 @@ app = FastAPI(
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
 )
+
+# ── Request ids and error bodies (inside CORS, so error responses keep the CORS headers) ──
+app.add_middleware(RequestIdMiddleware)
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 app.add_middleware(
