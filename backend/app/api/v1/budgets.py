@@ -23,6 +23,20 @@ def _owned_budget(db: Session, budget_id: int, user_id: int) -> Budget:
     return budget
 
 
+def _refuse_budgeted_category(db: Session, category_id: int, user_id: int) -> None:
+    """A budget for this category exists already: 409.
+
+    A user's request asks in front of its write. An agent's asks inside its transaction
+    (agent_writes), right after the Idempotency-Key was claimed, so that the row it gets is
+    the one committed when the write is serialized, and a retry with the key of a successful
+    create reaches the key's decision — the stored 201 — before this lookup. The 409 raised
+    inside the transaction rolls the claimed key row back: nothing was written, and the same
+    key can be used again.
+    """
+    if budget_service.get_by_category(db, category_id, user_id):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A budget for this category already exists.")
+
+
 @router.get(
     "/",
     response_model=list[BudgetResponse],
@@ -54,16 +68,17 @@ def create_budget(
     db: Session = DB,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    require_owned_category(db, data.category_id, ctx.user.id)
-    if budget_service.get_by_category(db, data.category_id, ctx.user.id):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A budget for this category already exists.",
-        )
     if ctx.actor == "user":
+        require_owned_category(db, data.category_id, ctx.user.id)
+        _refuse_budgeted_category(db, data.category_id, ctx.user.id)
         budget = budget_service.create(db, data, ctx.user.id)
     else:
         with agent_transaction(db, ctx) as session:
+            # Under the lock, after the Idempotency-Key was claimed (agent_writes): the category's ownership, then
+            # the budget for it — a replay of this create answers the stored 201 before it gets here, and a 404 or 409
+            # raised here rolls the claimed key row back, so the key can be retried.
+            require_owned_category(session, data.category_id, ctx.user.id)
+            _refuse_budgeted_category(session, data.category_id, ctx.user.id)
             check_budget_change(agent_token(session, ctx), None, data.amount)
             check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             budget = budget_service.create(session, data, ctx.user.id)

@@ -32,6 +32,8 @@ from app.services.transaction_service import transaction_service
 
 TXNS = f"{API}/transactions"
 CATS = f"{API}/categories"
+BUDGETS = f"{API}/budgets"
+PRESETS = f"{API}/presets"
 IMPORTS = f"{API}/imports/upload"
 CSV = b"date,amount,description\r\n2026-01-07,-1.00,Supermarkt\r\n"
 INVALID_KEY_DETAIL = "Idempotency-Key must be 1 to 128 printable ASCII characters (33 to 126)."
@@ -62,6 +64,40 @@ def _body(**overrides) -> bytes:
 
 def _names(client, jwt: str, collection: str) -> list[str]:
     return [row["name"] for row in client.get(f"{API}/{collection}/", headers=auth(jwt)).json()]
+
+
+# The three create routes that look a name up in front of their write — categories, budgets (a budget per category),
+# presets: the route, the agent's payload on each (`food`: a category of the user), what the route answers once that
+# name is taken, and the user's listing that shows what was created.
+CREATES = {
+    "category": {"path": f"{CATS}/", "payload": lambda food: {"name": "Spare"}, "taken": "Category 'Spare' already exists.", "listing": "categories"},
+    "budget": {
+        "path": f"{BUDGETS}/",
+        "payload": lambda food: {"category_id": food["id"], "amount": "200.00"},
+        "taken": "A budget for this category already exists.",
+        "listing": "budgets",
+    },
+    "preset": {
+        "path": f"{PRESETS}/",
+        "payload": lambda food: {"name": "bank", "profile": {"delimiter": ";"}},
+        "taken": "A preset named 'bank' already exists.",
+        "listing": "presets",
+    },
+}
+ROUTES = ["category", "budget", "preset"]
+
+
+def _create(client, route: str, food: dict, headers: dict):
+    """A create on one of the three routes, as an agent or a user sends it (the headers decide)."""
+    return client.post(CREATES[route]["path"], headers=headers, json=CREATES[route]["payload"](food))
+
+
+def _created(client, jwt: str, route: str) -> list:
+    """What the three creates left behind, as the user's listing shows it: the names, the budgeted categories, the names."""
+    listing = client.get(f"{API}/{CREATES[route]['listing']}/", headers=auth(jwt)).json()
+    if route == "budget":
+        return [budget["category_id"] for budget in listing]
+    return [row["name"] for row in listing if row["name"] in ("Spare", "bank")]
 
 
 # ── The hash of the request ─────────────────────────────────────────────────
@@ -313,15 +349,17 @@ def test_a_refused_take_over_leaves_the_stranded_row_to_the_24_hour_rule(client,
 
 
 def test_a_write_refused_before_its_transaction_leaves_no_key_row(client, make_user, db, monkeypatch):
-    """What the framework or a route refuses before the write's transaction — validation, a missing category, a name
-    that exists, a missing scope, the rate limit — never reaches the key: no row, and the key works afterwards."""
+    """What the framework or a route refuses before the write's transaction — validation, a missing category, a missing
+    scope, the rate limit — never reaches the key: no row, and the key works afterwards. The 409 of a name that exists
+    (a default category, here) is raised inside the transaction for an agent since the create routes look the name up
+    after the claim: it rolls the key row back with everything else — no row either way."""
     email, _ = make_user()
     writer = agent(db, email)
     reader = agent(db, email, scopes=["read"])
     refusals = [
         (client.post(f"{TXNS}/", headers=with_key(writer.headers), json={"date": "2026-01-05"}), 422),  # validation
         (client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload(category_id=999999)), 404),  # no such category
-        (client.post(f"{CATS}/", headers=with_key(writer.headers), json={"name": "Other"}), 409),  # the name exists: a route's own check
+        (client.post(f"{CATS}/", headers=with_key(writer.headers), json={"name": "Other"}), 409),  # the name exists: a route's own check, rolled back with the key row
         (client.post(f"{TXNS}/", headers=with_key(reader.headers), json=_payload()), 403),  # the read scope only
     ]
     monkeypatch.setattr("app.api.deps.rate_limiter", RateLimiter(limit=lambda: 0))
@@ -378,25 +416,171 @@ def test_a_replay_is_rate_limited_as_any_request_is(client, make_user, db, monke
     assert [(row.id, row.response_status, row.response_body) for row in keys(db)] == [(stored.id, 201, {"id": 41})]
 
 
-def test_a_create_whose_name_check_precedes_the_transaction_answers_409_on_a_retry_not_the_stored_201(client, make_user, db):
-    """Known gap, pinned so that a change is a decision: three create routes look the name up in front of their
-    transaction (categories, budgets, presets), so a retry with the key meets that lookup first and gets its 409 —
-    true, since the first run created the row, but not the stored 201 with `Idempotent-Replayed: true`. The claim
-    cannot move in front of it from inside `agent_transaction`; the lookup belongs under the lock, after the claim.
-    Every other write decides inside the transaction and replays."""
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_replayed_create_answers_the_stored_201_with_the_header_on_every_create_route(client, make_user, db, route):
+    """Categories, budgets and presets look the name up inside their transaction, after the key was claimed — like every
+    other refusal of an agent's write —, so a retry with the key of a successful create reaches the key's decision: it
+    answers the first 201 byte for byte, with `Idempotent-Replayed: true` and its own request id, not the 409 of the
+    name the first run created. One row, one audit row; the key row holds the first answer."""
     email, jwt = make_user()
     writer = agent(db, email)
+    food = create_category(client, jwt, "Food")
 
-    first = client.post(f"{CATS}/", headers=with_key(writer.headers), json={"name": "Spare"})
-    second = client.post(f"{CATS}/", headers=with_key(writer.headers), json={"name": "Spare"})
+    first = _create(client, route, food, with_key(writer.headers))
+    second = _create(client, route, food, {**with_key(writer.headers), "X-Request-ID": "agent-run-0002"})
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    assert second.content == first.content
+    assert REPLAYED not in first.headers and second.headers[REPLAYED] == "true"
+    assert second.headers["X-Request-ID"] == "agent-run-0002"
+    made = first.json()
+    assert _created(client, jwt, route) == [made["category_id"] if route == "budget" else made["name"]]
+    assert actions(db, writer.token.id) == [f"{route}.create"]
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (201, first.json())
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_create_refused_by_a_taken_name_answers_409_before_the_limit_and_leaves_no_key_row(client, make_user, db, route):
+    """The user has the name already; the agent's create under a key answers the route's 409. It is raised inside the
+    transaction now, after the claim, and rolls the claimed key row back with everything else: no key row, no audit row,
+    and the key is free afterwards. The lookup comes before the limits, as before: 409, not the exhausted daily limit."""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"daily_writes": 0})
+    food = create_category(client, jwt, "Food")
+    assert _create(client, route, food, auth(jwt)).status_code == 201  # the name is the user's now
+
+    refused = _create(client, route, food, with_key(writer.headers))
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json() == {"detail": CREATES[route]["taken"]}
+    assert REPLAYED not in refused.headers
+    assert keys(db) == []
+    assert actions(db, writer.token.id) == []
+
+    writer.token.limits = None
+    db.commit()
+    accepted = client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload())
+
+    assert accepted.status_code == 201, accepted.text
+    assert REPLAYED not in accepted.headers
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (201, accepted.json())
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_the_name_is_looked_up_under_the_lock_after_the_claim(client, make_user, db, route):
+    """Request A's create is held inside its transaction, after its count; B — the same token, the same name, another
+    key — arrives and waits for the token's row lock. A commits; B takes the lock and looks the name up there, under the
+    lock: it finds A's row and answers 409, rolling its own key row back. (With the lookup in front of the transaction B
+    saw no such name, waited for A, and then broke on the database's unique constraint: a 500.)"""
+    email, jwt = make_user()
+    writer = agent(db, email)
+    food = create_category(client, jwt, "Food")
+
+    with a_held_after_its_count() as rendezvous:
+        a_thread, a = request_in_thread(lambda: _create(client, route, food, with_key(writer.headers)))
+        assert rendezvous.a_counted.wait(TIMEOUT), "request A never reached its count"
+        b_thread, b = request_in_thread(lambda: _create(client, route, food, with_key(writer.headers, f"{KEY}-b")))
+        try:
+            assert rendezvous.b_arrived.wait(TIMEOUT), "request B never reached the token's row lock"
+        finally:
+            rendezvous.release_a.set()
+        b_thread.join(TIMEOUT)
+        a_thread.join(TIMEOUT)
+        assert not a_thread.is_alive() and not b_thread.is_alive(), "a request did not finish"
+
+    assert a["response"].status_code == 201, a["response"].text
+    refused = b["response"]
+    assert refused.status_code == 409, refused.text
+    assert refused.json() == {"detail": CREATES[route]["taken"]}
+    assert REPLAYED not in refused.headers
+    made = a["response"].json()
+    assert _created(client, jwt, route) == [made["category_id"] if route == "budget" else made["name"]]
+    assert actions(db, writer.token.id) == [f"{route}.create"]
+    assert [row.key for row in keys(db, writer.token.id)] == [KEY]  # B's key row went back with its 409
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_user_session_s_create_answers_the_same_409_and_404_and_ignores_the_key(client, make_user, db, route):
+    """The user's path is unchanged: the name is looked up in front of the transaction, a taken one answers 409, and the
+    key is ignored entirely — no key row, and the same key on the second create is the same 409."""
+    _, jwt = make_user()
+    food = create_category(client, jwt, "Food")
+
+    first = _create(client, route, food, {**auth(jwt), HEADER: KEY})
+    second = _create(client, route, food, {**auth(jwt), HEADER: KEY})
+    no_category = client.post(f"{BUDGETS}/", headers={**auth(jwt), HEADER: KEY}, json={"category_id": 999999, "amount": "200.00"})
 
     assert (first.status_code, second.status_code) == (201, 409), second.text
-    assert second.json() == {"detail": "Category 'Spare' already exists."}
+    assert second.json() == {"detail": CREATES[route]["taken"]}
     assert REPLAYED not in second.headers
-    assert "Spare" in _names(client, jwt, "categories")
-    assert actions(db, writer.token.id) == ["category.create"]
+    assert no_category.status_code == 404 and no_category.json() == {"detail": "Category not found."}
+    assert keys(db) == []
+
+
+@pytest.mark.parametrize("which", ["missing", "another-user-s"])
+def test_an_agent_s_budget_for_a_category_it_may_not_use_answers_404_and_leaves_no_key_row(client, make_user, db, which):
+    """The ownership check of a budget's category moved inside the transaction for an agent too (it stays in front of it
+    for a user): a category that does not exist, or another user's, answers 404 — before the limits — and rolls the key
+    row back, so the key is free afterwards."""
+    email, jwt = make_user()
+    _, other = make_user()
+    foreign = create_category(client, other, "Food")
+    writer = agent(db, email, limits={"daily_writes": 0})
+
+    refused = client.post(
+        f"{BUDGETS}/", headers=with_key(writer.headers), json={"category_id": 999999 if which == "missing" else foreign["id"], "amount": "200.00"}
+    )
+
+    assert refused.status_code == 404, refused.text
+    assert refused.json() == {"detail": "Category not found."}
+    assert REPLAYED not in refused.headers
+    assert keys(db) == [] and actions(db, writer.token.id) == []
+
+    writer.token.limits = None
+    db.commit()
+    food = create_category(client, jwt, "Food")
+    accepted = client.post(f"{BUDGETS}/", headers=with_key(writer.headers), json={"category_id": food["id"], "amount": "200.00"})
+
+    assert accepted.status_code == 201, accepted.text
+    assert REPLAYED not in accepted.headers
     row, = keys(db, writer.token.id)
-    assert (row.response_status, row.response_body) == (201, first.json())  # stored, just not reached by the retry
+    assert (row.response_status, row.response_body) == (201, accepted.json())
+
+
+def test_the_ownership_of_a_budget_s_category_is_judged_under_the_lock(client, make_user, db):
+    """Request A — the agent's delete of a category — is held inside its transaction, after its count; B, the same token,
+    creates a budget for that category under a key and waits for the lock. A commits: the category is gone. B takes the
+    lock and judges the ownership there: 404, nothing written, no key row. (Judged in front of the transaction, B saw
+    the category, waited for A, and then wrote a budget for a deleted one: a 500 on the foreign key.)"""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"allow_delete": True})
+    food = create_category(client, jwt, "Food")
+
+    with a_held_after_its_count() as rendezvous:
+        a_thread, a = request_in_thread(lambda: client.delete(f"{CATS}/{food['id']}", headers=writer.headers))
+        assert rendezvous.a_counted.wait(TIMEOUT), "request A never reached its count"
+        b_thread, b = request_in_thread(
+            lambda: client.post(f"{BUDGETS}/", headers=with_key(writer.headers), json={"category_id": food["id"], "amount": "200.00"})
+        )
+        try:
+            assert rendezvous.b_arrived.wait(TIMEOUT), "request B never reached the token's row lock"
+        finally:
+            rendezvous.release_a.set()
+        b_thread.join(TIMEOUT)
+        a_thread.join(TIMEOUT)
+        assert not a_thread.is_alive() and not b_thread.is_alive(), "a request did not finish"
+
+    assert a["response"].status_code == 204, a["response"].text
+    refused = b["response"]
+    assert refused.status_code == 404, refused.text
+    assert refused.json() == {"detail": "Category not found."}
+    assert REPLAYED not in refused.headers
+    assert client.get(f"{BUDGETS}/", headers=auth(jwt)).json() == []
+    assert actions(db, writer.token.id) == ["category.delete"]
+    assert keys(db) == []
 
 
 # ── In progress ──────────────────────────────────────────────────────────────

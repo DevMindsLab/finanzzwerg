@@ -38,6 +38,20 @@ def _deletable_category(db: Session, category_id: int, user_id: int) -> Category
     return cat
 
 
+def _refuse_taken_name(db: Session, name: str, user_id: int) -> None:
+    """Another of the user's categories carries the name already: 409.
+
+    A user's request asks in front of its write. An agent's asks inside its transaction
+    (agent_writes), right after the Idempotency-Key was claimed, so that the row it gets is
+    the one committed when the write is serialized, and a retry with the key of a successful
+    create reaches the key's decision — the stored 201 — before this lookup. The 409 raised
+    inside the transaction rolls the claimed key row back: nothing was written, and the same
+    key can be used again.
+    """
+    if category_service.get_by_name(db, name, user_id):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Category '{name}' already exists.")
+
+
 @router.get(
     "/",
     response_model=list[CategoryResponse],
@@ -67,14 +81,13 @@ def create_category(
     db: Session = DB,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    if category_service.get_by_name(db, data.name, ctx.user.id):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Category '{data.name}' already exists.",
-        )
     if ctx.actor == "user":
+        _refuse_taken_name(db, data.name, ctx.user.id)
         return category_service.create(db, data, ctx.user.id)
     with agent_transaction(db, ctx) as session:
+        # Under the lock, after the Idempotency-Key was claimed (agent_writes): a replay of this create answers the
+        # stored 201 before it gets here, and the 409 raised here rolls the claimed key row back, so the key can be retried.
+        _refuse_taken_name(session, data.name, ctx.user.id)
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         cat = category_service.create(session, data, ctx.user.id)
         audit_rows(session, ctx, request, "category.create", "category", [(cat.id, None, capture_category(cat))])
