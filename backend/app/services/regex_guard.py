@@ -65,6 +65,9 @@ def ensure_compilable(pattern: str) -> None:
         report = ("failure", f"{type(exc).__name__}: {exc}")
     finally:
         if process.pid is not None:
+            # A child that reported exits on its own a moment later; let it,
+            # and only terminate one that is still compiling or stuck.
+            process.join(0.2)
             if process.is_alive():
                 process.terminate()
                 process.join(1.0)

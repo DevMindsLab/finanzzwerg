@@ -13,6 +13,7 @@ from app.models.user import User
 from app.services import regex_guard
 from app.services import rule_service as service_module
 from app.services.regex_guard import PatternTooComplex
+import regex_guard_cpu_child
 from helpers import API, auth, create_category, list_transactions, upload_csv
 
 
@@ -216,6 +217,9 @@ def test_wall_clock_cap_only_catches_a_hung_child():
     assert regex_guard.GUARD_TIMEOUT_SECONDS >= 10.0
     assert regex_guard.COMPILE_TIME_BUDGET_SECONDS < regex_guard.CHILD_CPU_HARD_LIMIT_SECONDS <= regex_guard.COMPILE_TIME_BUDGET_SECONDS + 2
     assert regex_guard.CHILD_CPU_SOFT_LIMIT_SECONDS == regex_guard.COMPILE_TIME_BUDGET_SECONDS
+    # The kernel takes whole seconds; a fraction would silently floor the limit.
+    for limit in (regex_guard.CHILD_CPU_SOFT_LIMIT_SECONDS, regex_guard.CHILD_CPU_HARD_LIMIT_SECONDS):
+        assert int(limit) == limit
 
 
 def test_a_slow_but_cheap_child_is_not_called_too_complex(monkeypatch):
@@ -266,13 +270,32 @@ def test_a_slow_but_cheap_child_is_not_called_too_complex(monkeypatch):
     regex_guard.ensure_compilable("(")
 
 
-def test_a_cpu_bound_compile_is_killed_by_the_child():
-    # The pathological pattern does not fit the memory limit's failure mode
-    # here: it is compiled directly, so only the CPU limit can stop it.
+def test_a_cpu_bound_compile_is_stopped_by_the_child():
+    # The pathological patterns die on the memory limit first, so this runs the
+    # guard's real child code with a compile that only burns CPU: the kernel's
+    # CPU limit has to stop it after about two seconds and the guard has to
+    # refuse the pattern on the child's report (or its death).
+    ctx = multiprocessing.get_context("spawn")
+    parent_end, child_end = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=regex_guard_cpu_child.cpu_bound_child, args=("a", child_end), daemon=True)
     started = time.monotonic()
+    process.start()
+    child_end.close()
+    try:
+        report = parent_end.recv() if parent_end.poll(15) else ("timeout",)
+    finally:
+        if process.is_alive():
+            process.terminate()
+        process.join(5)
+        parent_end.close()
+        child_end.close()
+
+    elapsed = time.monotonic() - started
+    assert 1.5 <= elapsed <= 8.0, (elapsed, report)
+    assert report[0] in {"failure", "died"}, report
     with pytest.raises(PatternTooComplex):
-        regex_guard.ensure_compilable(PATHOLOGICAL_COMPILE_PATTERN)
-    assert time.monotonic() - started < 10.0
+        regex_guard._judge(report, "a")
+    assert process.exitcode != 0
 
 
 def _insert_legacy_regex_rule(email: str, category_id: int, pattern: str) -> None:
