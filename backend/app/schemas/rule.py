@@ -1,11 +1,11 @@
 from datetime import datetime
 from typing import Literal
 
-import regex
 from pydantic import BaseModel, Field, model_validator
 
 from app.models.rule import MatchType
 from app.schemas.category import CategoryResponse
+from app.services.regex_guard import ensure_compilable
 
 # Which transactions the rules are applied to after a rule write or on POST /rules/apply:
 # "inbox" only touches uncategorized transactions, "all" re-applies to every transaction
@@ -14,13 +14,10 @@ ApplyMode = Literal["inbox", "all"]
 
 
 def validate_regex_pattern(pattern: str, match_type: MatchType) -> None:
-    """Raise ValueError when a regex rule's pattern does not compile."""
+    """Raise ValueError when a regex rule's pattern does not compile or is too costly to compile."""
     if MatchType(match_type) is not MatchType.REGEX:
         return
-    try:
-        regex.compile(pattern)
-    except regex.error as exc:
-        raise ValueError(f"pattern is not a valid regular expression: {exc}") from exc
+    ensure_compilable(pattern)
 
 
 class RuleBase(BaseModel):

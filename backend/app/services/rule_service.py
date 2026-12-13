@@ -90,6 +90,9 @@ class RuleService:
 
     def _regex_matches(self, rule: Rule, description: str, cache: _RegexCache) -> bool:
         if rule.id not in cache.patterns:
+            # Compiled in-process and unbounded: regex_guard keeps such patterns
+            # out of the database on write, but patterns stored before that guard
+            # existed are still compiled here on every apply run.
             try:
                 cache.patterns[rule.id] = regex.compile(rule.pattern, regex.IGNORECASE)
             except regex.error as exc:

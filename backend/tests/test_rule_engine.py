@@ -7,7 +7,9 @@ import pytest
 from app.database import SessionLocal
 from app.models.rule import MatchType, Rule
 from app.models.user import User
+from app.services import regex_guard
 from app.services import rule_service as service_module
+from app.services.regex_guard import PatternTooComplex
 from helpers import API, auth, create_category, list_transactions, upload_csv
 
 
@@ -114,6 +116,92 @@ def test_catastrophic_regex_times_out_instead_of_hanging(client, make_user):
     assert response.json() == {"categorized": 0}
     assert elapsed < 1.0
     assert list_transactions(client, token)[0]["status"] == "uncategorized"
+
+
+# 34 characters: nested bounded repeats whose compilation runs for minutes.
+PATHOLOGICAL_COMPILE_PATTERN = r"(?:(?:(?:a{1000}){1000}){1000})"
+# Compiles in well under a second but needs a few hundred megabytes.
+MEMORY_HEAVY_PATTERN = r"((a{100}){100}){100}"
+
+
+def test_pathological_compile_pattern_is_rejected_quickly(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+
+    started = time.monotonic()
+    response = client.post(
+        f"{API}/rules/",
+        headers=auth(token),
+        json={"name": "bomb", "pattern": PATHOLOGICAL_COMPILE_PATTERN, "match_type": "regex", "category_id": category_id},
+    )
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 422, response.text
+    assert "Pattern is too complex to compile." in response.json()["detail"][0]["msg"]
+    assert elapsed < 6.0
+    assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
+
+
+@pytest.mark.parametrize("pattern", [MEMORY_HEAVY_PATTERN, r"((a{70}){100}){100}"])
+def test_memory_heavy_pattern_is_rejected(client, make_user, pattern):
+    # The second pattern stays inside the child's address-space limit but peaks
+    # at about 200 MB, so it exercises the memory budget itself.
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+
+    response = client.post(
+        f"{API}/rules/",
+        headers=auth(token),
+        json={"name": "bomb", "pattern": pattern, "match_type": "regex", "category_id": category_id},
+    )
+
+    assert response.status_code == 422, response.text
+    assert "Pattern is too complex to compile." in response.json()["detail"][0]["msg"]
+    assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
+
+
+def test_compile_check_accepts_ordinary_patterns(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+
+    for pattern in (r"^\d{4}-\d{2}-\d{2}$", r"(?i)rewe|aldi|lidl"):
+        response = client.post(
+            f"{API}/rules/",
+            headers=auth(token),
+            json={"name": pattern, "pattern": pattern, "match_type": "regex", "category_id": category_id},
+        )
+        assert response.status_code == 201, response.text
+
+    assert len(client.get(f"{API}/rules/", headers=auth(token)).json()) == 2
+
+
+def test_compile_check_applies_on_update_too(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    rule_id = _create_rule(client, token, category_id, pattern=r"^coffee \d+$", match_type="regex")["id"]
+
+    response = client.patch(f"{API}/rules/{rule_id}", headers=auth(token), json={"pattern": PATHOLOGICAL_COMPILE_PATTERN})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == "Pattern is too complex to compile."
+    assert client.get(f"{API}/rules/{rule_id}", headers=auth(token)).json()["pattern"] == r"^coffee \d+$"
+
+
+@pytest.mark.parametrize("report", [("timeout",), ("died",), ("failure", "MemoryError")])
+def test_compile_guard_refuses_pattern_when_child_fails(report):
+    # Shapes the API tests cannot reach deterministically: a child that fails
+    # must refuse the pattern instead of raising something else.
+    with pytest.raises(PatternTooComplex):
+        regex_guard._judge(report, "a")
+
+
+def test_compile_guard_terminates_a_child_past_the_wall_clock_budget(monkeypatch):
+    # The pathological API patterns fail on the memory limit first, so shrink
+    # the wall clock to force the path that kills a still-running child.
+    monkeypatch.setattr(regex_guard, "GUARD_TIMEOUT_SECONDS", 0.0)
+
+    with pytest.raises(PatternTooComplex):
+        regex_guard.ensure_compilable("a")
 
 
 def _insert_legacy_regex_rule(email: str, category_id: int, pattern: str) -> None:
