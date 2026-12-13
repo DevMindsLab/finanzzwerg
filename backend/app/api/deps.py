@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from app.core.security import decode_access_token
 from app.database import SessionLocal
@@ -60,19 +61,25 @@ def get_auth_context(
     """Resolve the bearer credential: `fzw_…` is an agent token, anything else the session JWT.
 
     The stored scopes count only as a list of strings; anything else (a direct DB
-    write) is an invalid token, never a 500 or access.
+    write) is an invalid token, never a 500 or access. So is a token row that is
+    gone by the time it is read: its owner deleted the account on another
+    connection in the instant after the throttle write.
     """
     if credentials is None:
         raise _unauthorized("Not authenticated.")
     secret = credentials.credentials
     if secret.startswith(PREFIX):
         row = token_service.verify(db, secret)
-        if row is None or not has_valid_scopes(row.scopes):
+        try:
+            scopes = None if row is None else row.scopes
+        except ObjectDeletedError as exc:
+            raise _unauthorized("Invalid or revoked token.") from exc
+        if scopes is None or not has_valid_scopes(scopes):
             raise _unauthorized("Invalid or revoked token.")
         user = auth_service.get_by_id(db, row.user_id)
         if not user or not user.is_active:
             raise _unauthorized("User not found or inactive.")
-        ctx = AuthContext(user=user, actor="agent", token_id=row.id, scopes=frozenset(row.scopes))
+        ctx = AuthContext(user=user, actor="agent", token_id=row.id, scopes=frozenset(scopes))
     else:
         user_id = decode_access_token(secret)
         if user_id is None:

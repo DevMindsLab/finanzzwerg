@@ -1,14 +1,14 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.body_limit import BodySizeLimitMiddleware
 from app.api.errors import RequestIdMiddleware, validation_error_response
 from app.api.scopes import scope_guard
-from app.api.v1 import analytics, auth, budgets, categories, dashboard, imports, presets, rules, transactions
+from app.api.v1 import analytics, audit, auth, budgets, categories, dashboard, imports, presets, rules, tokens, transactions
 from app.config import settings
 
 logging.basicConfig(
@@ -70,25 +70,8 @@ app.include_router(presets.router,      prefix=f"{PREFIX}/presets",      tags=["
 app.include_router(budgets.router,      prefix=f"{PREFIX}/budgets",      tags=["budgets"],      dependencies=GUARD)
 app.include_router(dashboard.router,    prefix=f"{PREFIX}/dashboard",    tags=["dashboard"],    dependencies=GUARD)
 app.include_router(analytics.router,    prefix=f"{PREFIX}/analytics",    tags=["analytics"],    dependencies=GUARD)
-
-
-# ── Reserved prefixes ────────────────────────────────────────────────────────
-# The token management and audit routers arrive in later tasks. Until then a
-# guarded fallback keeps the scope guard in charge of these paths, so an agent
-# token already answers 403 where everybody else gets the usual 404.
-def _not_implemented(reserved_path: str = "") -> None:
-    raise HTTPException(status_code=404)
-
-
-for _prefix in ("/api/v1/tokens", "/api/v1/audit"):
-    for _path in (_prefix, f"{_prefix}/{{reserved_path:path}}"):
-        app.add_api_route(
-            _path,
-            _not_implemented,
-            methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-            include_in_schema=False,
-            dependencies=[Depends(scope_guard)],
-        )
+app.include_router(audit.router,        prefix=f"{PREFIX}/audit",        tags=["audit"],        dependencies=GUARD)
+app.include_router(tokens.router,       prefix=f"{PREFIX}/tokens",       tags=["tokens"],       dependencies=GUARD)
 
 
 @app.get("/health", tags=["meta"])

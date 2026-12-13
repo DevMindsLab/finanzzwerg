@@ -1,0 +1,54 @@
+"""The audit log: who did what, as a user or through which agent token.
+
+`record` only adds the row to the caller's transaction, so a change and its
+audit entry are committed together (or not at all) by the code that made the change.
+"""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.audit_log import AuditLog
+
+if TYPE_CHECKING:
+    from app.api.deps import AuthContext
+
+
+class AuditService:
+    def record(
+        self,
+        db: Session,
+        ctx: AuthContext,
+        action: str,
+        resource_type: str,
+        resource_id: int | str | None,
+        before: dict | None,
+        after: dict | None,
+        request_id: str | None,
+    ) -> None:
+        """Add one entry for the acting context. Does not commit: the caller's transaction decides."""
+        db.add(
+            AuditLog(
+                user_id=ctx.user.id,
+                actor=ctx.actor,
+                api_token_id=ctx.token_id,
+                action=action,
+                resource_type=resource_type,
+                resource_id=str(resource_id) if resource_id is not None else None,
+                before=before,
+                after=after,
+                request_id=request_id,
+            )
+        )
+
+    def list(self, db: Session, user_id: int, limit: int, before_id: int | None = None) -> list[AuditLog]:
+        """The user's entries, newest first, at most `limit`; with `before_id` only the ones older than it."""
+        statement = select(AuditLog).where(AuditLog.user_id == user_id)
+        if before_id is not None:
+            statement = statement.where(AuditLog.id < before_id)
+        return list(db.execute(statement.order_by(AuditLog.id.desc()).limit(limit)).scalars())
+
+
+audit_service = AuditService()

@@ -46,9 +46,13 @@ def has_valid_scopes(value: object) -> bool:
 
 class TokenService:
     def create(
-        self, db: Session, user_id: int, name: str, scopes: list[str], expires_in_days: int | None
+        self, db: Session, user_id: int, name: str, scopes: list[str], expires_in_days: int | None, commit: bool = True
     ) -> tuple[ApiToken, str]:
-        """Store a new token and return it together with its secret (the only time it exists)."""
+        """Store a new token and return it together with its secret (the only time it exists).
+
+        With `commit=False` the row is only flushed: it stays in the caller's
+        transaction, which can then commit it together with its audit entry.
+        """
         if expires_in_days is not None and expires_in_days < 1:
             raise ValueError(f"expires_in_days must be 1 or more, got {expires_in_days} (None means never).")
         secret = PREFIX + secrets.token_urlsafe(30)
@@ -61,7 +65,10 @@ class TokenService:
             expires_at=datetime.now(timezone.utc) + timedelta(days=expires_in_days) if expires_in_days else None,
         )
         db.add(token)
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()  # the session does not autoflush, and refresh needs the row to exist
         db.refresh(token)
         return token, secret
 
@@ -111,14 +118,18 @@ class TokenService:
         # there) or because the row is gone (it is not).
         return db.query(ApiToken.id).filter(ApiToken.id == token_id).first() is not None
 
-    def revoke(self, db: Session, token_id: int, user_id: int) -> bool:
-        """Revoke one of the user's own tokens. False when there is no such token; a second call changes nothing."""
+    def revoke(self, db: Session, token_id: int, user_id: int, commit: bool = True) -> bool:
+        """Revoke one of the user's own tokens. False when there is no such token; a second call changes nothing.
+
+        With `commit=False` the change stays in the caller's transaction (as with `create`).
+        """
         row = db.query(ApiToken).filter(ApiToken.id == token_id, ApiToken.user_id == user_id).first()
         if row is None:
             return False
         if row.revoked_at is None:
             row.revoked_at = datetime.now(timezone.utc)
-            db.commit()
+            if commit:
+                db.commit()
         return True
 
 
