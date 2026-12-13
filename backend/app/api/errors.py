@@ -69,9 +69,9 @@ def _redacted(errors) -> list[dict]:
     """pydantic's error entries with the input of a secret field left out.
 
     An entry whose `loc` ends in a secret field loses its `input`: that is the
-    secret itself. An entry that echoes a body which is not a JSON object (a
-    form post, broken JSON) loses its `input` as well: as one string it cannot
-    be told apart from a password. Every other entry keeps its input as it was,
+    secret itself. An entry that echoes a body that reaches validation as one string (a
+    form post, plain text) loses its `input` as well: in one string a password
+    cannot be told apart from the rest. Every other entry keeps its input as it was,
     except for the secret keys of an echoed object or list (a missing field).
     Nothing else is touched.
     """
@@ -83,8 +83,8 @@ def _redacted(errors) -> list[dict]:
         elif isinstance(error.get("input"), (str, bytes)) and (
             error.get("type") == "json_invalid" or tuple(loc) == ("body",)
         ):
-            # A body that is not a JSON object reaches validation as one string (a
-            # form post, broken JSON): a password in it cannot be told from the rest.
+            # A body that reaches validation as one string (a form post, plain
+            # text): a password in it cannot be told from the rest.
             error = {key: item for key, item in error.items() if key != "input"}
         elif isinstance(error.get("input"), (dict, list, tuple)):
             error = {**error, "input": _without_secrets(error["input"])}
