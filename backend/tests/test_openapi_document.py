@@ -18,12 +18,28 @@ def _operations() -> dict[tuple[str, str], dict]:
     }
 
 
+def _resource(path: str) -> str:
+    """The collection an operation belongs to: its first segment under /api/v1 (health stands alone)."""
+    parts = path.split("/")
+    return parts[3] if len(parts) > 3 else "health"
+
+
 def test_every_operation_has_a_summary_and_a_resource_action_operation_id():
-    undocumented = [
-        f"{method} {path}: summary={operation.get('summary')!r}, operationId={operation.get('operationId')!r}"
-        for (method, path), operation in _operations().items()
-        if not operation.get("summary") or not OPERATION_ID.fullmatch(operation.get("operationId") or "")
-    ]
+    # FastAPI fills a summary and an operation id from the function name when a
+    # route declares none, which looks like `login_api_v1_auth_login_post`: it
+    # embeds the path and repeats the resource instead of naming an action.
+    undocumented = []
+    for (method, path), operation in _operations().items():
+        operation_id = operation.get("operationId") or ""
+        resource = _resource(path)
+        right_form = (
+            operation_id.startswith(resource + "_")
+            and not operation_id.startswith(f"{resource}_{resource}_")
+            and "api_v1" not in operation_id
+            and OPERATION_ID.fullmatch(operation_id)
+        )
+        if not operation.get("summary") or not right_form:
+            undocumented.append(f"{method} {path}: summary={operation.get('summary')!r}, operationId={operation_id!r}")
 
     assert undocumented == []
 

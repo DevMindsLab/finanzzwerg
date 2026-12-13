@@ -1,5 +1,7 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
+from app.schemas.guards import bcrypt_storable_password
+
 
 def _validate_email_domain(email: str) -> str:
     """Reject underscores in the domain part of an email address."""
@@ -12,6 +14,8 @@ def _validate_email_domain(email: str) -> str:
 class UserRegister(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=8)
+
+    _storable_password = bcrypt_storable_password("password")
 
     @field_validator("email", mode="after")
     @classmethod
@@ -28,6 +32,8 @@ class UserProfileUpdate(BaseModel):
     email: EmailStr | None = Field(None, max_length=255)
     current_password: str | None = None
     new_password: str | None = Field(None, min_length=8)
+
+    _storable_password = bcrypt_storable_password("new_password")
 
     @field_validator("email", mode="after")
     @classmethod

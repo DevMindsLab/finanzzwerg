@@ -136,3 +136,22 @@ def test_other_rejected_input_is_still_echoed(client):
     assert error["loc"] == ["body", "email"]
     assert error["input"] == "not-an-email"
     assert "ctx" in error  # untouched: only the input of a secret entry is dropped
+
+
+def test_a_body_that_is_not_json_is_not_echoed(client):
+    """A form post or broken JSON reaches validation as one string, which may carry a password anywhere."""
+    form = client.post(
+        "/api/v1/auth/login",
+        data={"email": "user@example.com", "password": SECRET},
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert form.status_code == 422, form.text
+    assert SECRET not in form.text
+
+    broken = client.post(
+        "/api/v1/auth/login",
+        content=b'{"email": "user@example.com", "password": "' + SECRET.encode() + b'"',
+        headers={"Content-Type": "application/json"},
+    )
+    assert broken.status_code == 422, broken.text
+    assert SECRET not in broken.text

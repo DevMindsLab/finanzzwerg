@@ -156,13 +156,13 @@ class TransactionService:
     def create_manual(self, db: Session, data: TransactionManualCreate, user_id: int) -> Transaction:
         """A manually entered transaction.
 
-        It carries the same hash the CSV parser computes for (date, amount,
-        description), so a later import of the same row is skipped as a
-        duplicate instead of inserting a second transaction.
+        It carries a hash over (date, amount, description) like a CSV row, so a
+        later import of the same row is skipped as a duplicate instead of
+        inserting a second transaction.
 
-        The amount is quantised to two decimals first: the parser hashes the
-        CSV row's text ("12.50"), so "12.5" or "1E+2" must be normalised to
-        hash the same.
+        The amount is quantised to two decimals first. The parser hashes the
+        amount as its text reads after normalisation, keeping the decimal
+        places: "12.50" hashes the same as this row, "12.5" does not.
         """
         amount = data.amount.quantize(Decimal("0.01"))
         txn = Transaction(

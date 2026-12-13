@@ -116,7 +116,10 @@ async def upload_csv(
         negate_amount=negate_amount,
     )
 
-    job = import_service.create_job(db, os.path.basename(file.filename), profile, current_user.id)
+    # Only the file's name, for either separator: the browser may send a full path.
+    job = import_service.create_job(
+        db, os.path.basename(file.filename.replace("\\", "/")), profile, current_user.id
+    )
     background_tasks.add_task(_run_import, job.id, content)
     return job
 

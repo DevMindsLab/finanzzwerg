@@ -78,6 +78,12 @@ def _redacted(errors) -> list[dict]:
         loc = error.get("loc") or ()
         if loc and _is_secret(loc[-1]):
             error = {key: item for key, item in error.items() if key != "input"}
+        elif isinstance(error.get("input"), (str, bytes)) and (
+            error.get("type") == "json_invalid" or tuple(loc) == ("body",)
+        ):
+            # A body that is not a JSON object reaches validation as one string (a
+            # form post, broken JSON): a password in it cannot be told from the rest.
+            error = {key: item for key, item in error.items() if key != "input"}
         elif isinstance(error.get("input"), (dict, list, tuple)):
             error = {**error, "input": _without_secrets(error["input"])}
         redacted.append(error)
