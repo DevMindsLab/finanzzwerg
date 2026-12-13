@@ -34,11 +34,13 @@ class TransactionService:
     }
 
     def _order_clause(self, sort: str) -> tuple:
-        """order_by clause for `field[:asc|desc]`; a bare field means desc."""
+        """order_by clause for `field[:asc|desc]`; a bare field sorts ascending."""
         field, _, direction = sort.partition(":")
         column = self._SORT_COLUMNS[field]
-        primary = column.asc() if direction == "asc" else column.desc()
-        # Stable fallback on id so equal dates keep a deterministic order.
+        primary = column.desc() if direction == "desc" else column.asc()
+        if field == "id":
+            return (primary,)
+        # Stable fallback on id so equal values keep a deterministic order.
         return (primary, Transaction.id.desc())
 
     # ── Filtering ─────────────────────────────────────────────────────────────

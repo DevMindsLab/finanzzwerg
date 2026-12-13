@@ -3,6 +3,8 @@ import csv
 import io
 import json
 
+import pytest
+
 from helpers import auth, list_transactions, upload_csv
 
 API = "/api/v1"
@@ -11,6 +13,37 @@ EXPORT_URL = f"{API}/transactions/export"
 
 # Documented CSV column order of the export (fixed).
 EXPORT_COLUMNS = ["id", "date", "amount", "description", "category_id", "status", "raw_data"]
+
+# Uploaded in this order, so the ids run 1..6.
+SORT_ROWS = [
+    ["2026-01-03", "-30.00", "Rent"],
+    ["2026-01-01", "100.00", "Salary"],
+    ["2026-01-02", "-5.00", "Coffee"],
+    ["2026-01-04", "-1.00", "Apple"],
+    ["2026-01-02", "-2.00", "Tea"],
+    ["2026-01-05", "-5.00", "Bus"],
+]
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"sort": "date"}, ["Salary", "Tea", "Coffee", "Rent", "Apple", "Bus"]),  # equal dates keep id desc
+        ({"sort": "amount"}, ["Rent", "Bus", "Coffee", "Tea", "Apple", "Salary"]),  # biggest expense first
+        ({"sort": "description"}, ["Apple", "Bus", "Coffee", "Rent", "Salary", "Tea"]),
+        ({"sort": "id"}, ["Rent", "Salary", "Coffee", "Apple", "Tea", "Bus"]),
+        ({"sort": "id:desc"}, ["Bus", "Tea", "Apple", "Coffee", "Salary", "Rent"]),
+        ({}, ["Bus", "Apple", "Rent", "Tea", "Coffee", "Salary"]),  # no parameter: the date:desc default
+    ],
+)
+def test_bare_sort_field_sorts_ascending(client, make_user, params, expected):
+    _, token = make_user()
+    upload_csv(client, token, SORT_ROWS)
+
+    r = client.get(LIST_URL, headers=auth(token), params=params)
+
+    assert r.status_code == 200, r.text
+    assert [item["description"] for item in r.json()["items"]] == expected
 
 
 def test_sort_by_amount_asc(client, make_user):
