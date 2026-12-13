@@ -1,0 +1,715 @@
+"""Undo for what an agent token did: one request is one unit, undone as a whole, atomically, with a conflict when a
+row is no longer in the state the action left it in; every undone unit gets an audit.undo row and its markers."""
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import String, insert, select
+
+from agent_helpers import REQUEST_ID, agent
+from app.database import SessionLocal
+from app.models import AuditLog, Budget, Category, CSVPreset, Rule, Transaction
+from app.services import agent_writes
+from helpers import API, auth, create_category, upload_csv
+from conftest import PASSWORD
+from lock_helpers import TIMEOUT, a_held_after_its_count, request_in_thread, wait_for_lock_waiters
+from undo_helpers import UNDOABLE_ACTIONS, all_rows, agent_rows, fresh_agent, listing, undo, undo_rows, undo_since
+
+TXNS = f"{API}/transactions"
+RULES = f"{API}/rules"
+CATEGORIES = f"{API}/categories"
+BUDGETS = f"{API}/budgets"
+PRESETS = f"{API}/presets"
+
+
+@pytest.fixture
+def db():
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def _payload(**overrides) -> dict:
+    return {"date": "2026-01-05", "amount": "-12.50", "description": "Coffee", "category_id": None, **overrides}
+
+
+def manual(client, jwt: str, **overrides) -> dict:
+    response = client.post(f"{TXNS}/", headers=auth(jwt), json=_payload(**overrides))
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def txn_row(db, txn_id: int) -> Transaction:
+    db.expire_all()
+    return db.get(Transaction, txn_id)
+
+
+def entry_by_action(db, token_id: int, action: str) -> AuditLog:
+    matches = [row for row in agent_rows(db, token_id) if row.action == action]
+    assert len(matches) == 1, matches
+    return matches[0]
+
+
+def categorized_pair(client, jwt, db, writer, description="Coffee"):
+    """A manual row in the inbox that the agent then categorizes into a fresh category; (txn, category, entry)."""
+    txn = manual(client, jwt, description=description)
+    food = create_category(client, jwt, "Kiosk")
+    assert client.post(f"{TXNS}/{txn['id']}/categorize", headers=writer.headers, json={"category_id": food["id"]}).status_code == 200
+    return txn, food, entry_by_action(db, writer.token.id, "transaction.categorize")
+
+
+# ── The unit ──────────────────────────────────────────────────────────────────
+
+
+def test_unit_rows_share_created_at(client, make_user, db):
+    """One agent request writes its rows in one transaction, and now() is that transaction's time: the rows of one
+    request carry the same created_at to the microsecond. The probe for the contract's definition of a unit."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+    for day in ("2026-01-05", "2026-01-06", "2026-01-07"):
+        manual(client, jwt, date=day, description=f"coffee {day}")
+    food = create_category(client, jwt, "Kiosk")
+
+    response = client.post(f"{RULES}/", headers=writer.headers, json={"name": "coffee", "pattern": "coffee", "category_id": food["id"]})
+
+    assert response.status_code == 201, response.text
+    rows = agent_rows(db, writer.token.id)
+    assert [row.action for row in rows] == ["rule.create", "transaction.categorize", "transaction.categorize", "transaction.categorize"]
+    stamps = {row.created_at for row in rows}
+    assert len(stamps) == 1, stamps
+    stored = db.execute(select(AuditLog.created_at).where(AuditLog.api_token_id == writer.token.id)).scalars().all()
+    assert len(set(stored)) == 1 and stored == [rows[0].created_at] * 4
+    # The same instant to the microsecond as the database stores it (its text form drops trailing zeros).
+    text_form = db.execute(select(AuditLog.created_at.cast(String)).where(AuditLog.api_token_id == writer.token.id)).scalars().all()
+    assert len(set(text_form)) == 1 and len(text_form[0].split(".")[1].split("+")[0]) >= 5
+    assert [row.request_id for row in rows] == [REQUEST_ID] * 4
+
+
+def test_a_reused_request_id_does_not_glue_two_requests(client, make_user, db):
+    """Two requests of one token with the same X-Request-ID are two units: their rows have different created_at."""
+    email, jwt = make_user()
+    writer = agent(db, email)  # every request carries the same X-Request-ID
+    txn = manual(client, jwt)
+    assert client.patch(f"{TXNS}/{txn['id']}", headers=writer.headers, json={"description": "Tea"}).status_code == 200
+    assert client.patch(f"{TXNS}/{txn['id']}", headers=writer.headers, json={"description": "Cake"}).status_code == 200
+
+    first, second = agent_rows(db, writer.token.id)
+    assert (first.action, second.action) == ("transaction.update", "transaction.update")
+    assert first.request_id == second.request_id == REQUEST_ID
+    assert first.created_at != second.created_at
+
+
+# ── POST /audit/{id}/undo ─────────────────────────────────────────────────────
+
+
+def test_undo_restores_previous_category(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, food, entry = categorized_pair(client, jwt, db, writer)
+
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"undone": 1, "skipped": 0}
+    row = txn_row(db, txn["id"])
+    assert (row.category_id, row.status.value) == (None, "uncategorized")
+    served = client.get(f"{TXNS}/{txn['id']}", headers=auth(jwt)).json()
+    assert (served["category_id"], served["status"]) == (None, "uncategorized")
+    # The audit row of the undo, and the markers on the undone row.
+    marked, = undo_rows(db, writer.user.id)
+    assert (marked.actor, marked.api_token_id, marked.action, marked.resource_type) == ("user", None, "audit.undo", "audit")
+    assert (marked.resource_id, marked.before, marked.after) == (str(entry.id), None, {"undone_entry_ids": [entry.id]})
+    assert marked.request_id == response.headers["X-Request-ID"]
+    undone, = [r for r in agent_rows(db, writer.token.id)]
+    assert undone.undone_at is not None and undone.undone_by_entry_id == marked.id
+    assert marked.undone_at is None and marked.undone_by_entry_id is None
+    # The original row stays counted: the undo writes no agent row and removes none.
+    assert [r.action for r in all_rows(db, writer.user.id)] == ["transaction.categorize", "audit.undo"]
+
+    again = undo(client, jwt, entry.id)
+
+    assert again.status_code == 409, again.text
+    assert again.json() == {"detail": "This entry was already undone.", "code": "already_undone", "request_id": again.headers["X-Request-ID"]}
+    assert len(undo_rows(db, writer.user.id)) == 1
+
+
+def test_undo_of_a_transaction_update_writes_back_every_captured_field(client, make_user, db):
+    """before is the state: date, amount, description, category_id, status, hash and import_job_id all come back."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn = manual(client, jwt, date="2026-01-05", amount="-12.50", description="Coffee")
+    other = create_category(client, jwt, "Kiosk")
+    before = txn_row(db, txn["id"])
+    before_hash = before.hash
+
+    assert client.patch(
+        f"{TXNS}/{txn['id']}", headers=writer.headers,
+        json={"date": "2026-02-06", "amount": "-7.00", "description": "Tea", "category_id": other["id"], "status": "ignored"},
+    ).status_code == 200
+    entry = entry_by_action(db, writer.token.id, "transaction.update")
+    assert entry.before["hash"] == before_hash and entry.after["hash"] != before_hash
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    row = txn_row(db, txn["id"])
+    assert (row.date.isoformat(), str(row.amount), row.description, row.category_id, row.status.value) == (
+        "2026-01-05", "-12.50", "Coffee", None, "uncategorized",
+    )
+    assert row.hash == before_hash and row.import_job_id is None
+    assert agent_writes.capture_transaction(row) == entry.before
+
+
+def test_undo_conflict_when_the_row_changed_since(client, make_user, db):
+    """The user edits the transaction after the agent: the row is no longer in the state the action left it in."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, food, entry = categorized_pair(client, jwt, db, writer)
+    assert client.patch(f"{TXNS}/{txn['id']}", headers=auth(jwt), json={"description": "Edited by the user"}).status_code == 200
+    rows_before = [(r.id, r.action, r.undone_at) for r in all_rows(db, writer.user.id)]
+
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": f"Entry {entry.id} cannot be undone: the row changed since.",
+        "code": "undo_conflict",
+        "request_id": response.headers["X-Request-ID"],
+    }
+    row = txn_row(db, txn["id"])
+    assert (row.category_id, row.status.value, row.description) == (food["id"], "categorized", "Edited by the user")
+    assert undo_rows(db, writer.user.id) == []
+    assert [(r.id, r.action, r.undone_at) for r in all_rows(db, writer.user.id)] == rows_before
+
+
+def test_undo_is_atomic_when_a_later_row_conflicts(client, make_user, db):
+    """One request, three transactions: the first two would restore, the third was edited by the user since.
+    Nothing changes: not the first two, no marker, no audit.undo row. Rows are undone newest first, so the
+    edited one (the oldest row, the lowest transaction id) is the last to be judged: two restores precede it."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    food = create_category(client, jwt, "Kiosk")
+    txns = [manual(client, jwt, date=f"2026-01-0{i}", description=f"coffee {i}") for i in (5, 6, 7)]
+    ids = [t["id"] for t in txns]
+    response = client.post(f"{TXNS}/bulk-categorize", headers=writer.headers, json={"transaction_ids": ids, "category_id": food["id"]})
+    assert response.status_code == 200, response.text
+    unit = [r for r in agent_rows(db, writer.token.id) if r.action == "transaction.categorize"]
+    assert [r.resource_id for r in unit] == [str(i) for i in ids]
+    assert client.patch(f"{TXNS}/{ids[0]}", headers=auth(jwt), json={"description": "Edited"}).status_code == 200
+    rows_before = [(r.id, r.action, r.undone_at) for r in all_rows(db, writer.user.id)]
+
+    response = undo(client, jwt, unit[2].id)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": f"Entry {unit[0].id} cannot be undone: the row changed since.",
+        "code": "undo_conflict",
+        "request_id": response.headers["X-Request-ID"],
+    }
+    states = [(txn_row(db, i).category_id, txn_row(db, i).status.value) for i in ids]
+    assert states == [(food["id"], "categorized")] * 3
+    assert undo_rows(db, writer.user.id) == []
+    assert [(r.id, r.action, r.undone_at) for r in all_rows(db, writer.user.id)] == rows_before
+
+
+def test_undo_of_a_bulk_categorize_restores_each_rows_own_before(client, make_user, db):
+    """A bulk over a categorized and an uncategorized row: each gets its own before back, one audit.undo row."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    kiosk = create_category(client, jwt, "Kiosk")
+    food = create_category(client, jwt, "Food")
+    first = manual(client, jwt, date="2026-01-05", description="one")
+    second = manual(client, jwt, date="2026-01-06", description="two", category_id=food["id"])
+    ignored = manual(client, jwt, date="2026-01-07", description="three")
+    assert client.patch(f"{TXNS}/{ignored['id']}", headers=auth(jwt), json={"status": "ignored"}).status_code == 200
+
+    response = client.post(
+        f"{TXNS}/bulk-categorize", headers=writer.headers, json={"transaction_ids": [first["id"], second["id"], ignored["id"]], "category_id": kiosk["id"]},
+    )
+    assert response.status_code == 200, response.text
+    unit = [r for r in agent_rows(db, writer.token.id)]
+    assert [r.resource_id for r in unit] == [str(first["id"]), str(second["id"]), str(ignored["id"])]
+
+    assert undo(client, jwt, unit[1].id).json() == {"undone": 1, "skipped": 0}
+
+    states = [(txn_row(db, t["id"]).category_id, txn_row(db, t["id"]).status.value) for t in (first, second, ignored)]
+    assert states == [(None, "uncategorized"), (food["id"], "categorized"), (None, "ignored")]
+    marked, = undo_rows(db, writer.user.id)
+    assert marked.resource_id == str(unit[0].id)
+    assert marked.after == {"undone_entry_ids": [r.id for r in unit]}
+    assert [r.undone_by_entry_id for r in agent_rows(db, writer.token.id)] == [marked.id] * 3
+    assert len({r.undone_at for r in agent_rows(db, writer.token.id)}) == 1
+
+
+# ── create: the row goes; delete: the row comes back with its old id ─────────
+
+
+def test_undo_of_a_create_deletes_the_row(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    created = client.post(f"{TXNS}/", headers=writer.headers, json=_payload()).json()
+    entry = entry_by_action(db, writer.token.id, "transaction.create")
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    assert txn_row(db, created["id"]) is None
+    assert client.get(f"{TXNS}/{created['id']}", headers=auth(jwt)).status_code == 404
+
+
+def test_undo_of_a_create_conflicts_when_the_row_changed_since(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    created = client.post(f"{TXNS}/", headers=writer.headers, json=_payload()).json()
+    entry = entry_by_action(db, writer.token.id, "transaction.create")
+    assert client.patch(f"{TXNS}/{created['id']}", headers=auth(jwt), json={"description": "Edited"}).status_code == 200
+
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "undo_conflict"
+    assert txn_row(db, created["id"]).description == "Edited"
+    assert undo_rows(db, writer.user.id) == []
+
+
+def test_undo_of_a_delete_reinserts_it_with_the_old_id(client, make_user, db):
+    """A manual row: back with its id, its hash and its import_job_id (none), its category and its status."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    food = create_category(client, jwt, "Kiosk")
+    txn = manual(client, jwt, category_id=food["id"])
+    before = agent_writes.capture_transaction(txn_row(db, txn["id"]))
+    assert client.delete(f"{TXNS}/{txn['id']}", headers=writer.headers).status_code == 204
+    assert txn_row(db, txn["id"]) is None
+    entry = entry_by_action(db, writer.token.id, "transaction.delete")
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    row = txn_row(db, txn["id"])
+    assert row is not None and row.user_id == writer.user.id
+    assert agent_writes.capture_transaction(row) == before
+    assert (row.category_id, row.status.value) == (food["id"], "categorized")
+
+
+def test_undo_of_a_delete_reinserts_an_imported_row_with_hash_and_import_job(client, make_user, db):
+    """An imported row comes back with the hash and the import job it had, so a re-import still skips it."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    job = upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]])
+    imported = client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"][0]
+    imported_row = txn_row(db, imported["id"])
+    imported_hash, imported_job = imported_row.hash, imported_row.import_job_id
+    assert imported["import_job_id"] == job["id"] and imported_hash and imported_job == job["id"]
+    assert client.delete(f"{TXNS}/{imported['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "transaction.delete")
+    assert (entry.before["hash"], entry.before["import_job_id"]) == (imported_hash, job["id"])
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    row = txn_row(db, imported["id"])
+    assert (row.id, row.hash, row.import_job_id) == (imported["id"], imported_hash, job["id"])
+    # The deduplication sees the row again.
+    again = upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]])
+    assert (again["processed_rows"], again["duplicate_rows"]) == (0, 1)
+    assert len(client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"]) == 1
+
+
+def test_undo_of_a_delete_conflicts_when_a_row_with_that_id_exists(client, make_user, db, monkeypatch):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    txn = manual(client, jwt)
+    assert client.delete(f"{TXNS}/{txn['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "transaction.delete")
+    # A row with that id exists again (a direct insert with the old id: nothing in the API reuses an id).
+    with SessionLocal() as other:
+        other.execute(insert(Transaction).values(id=txn["id"], user_id=writer.user.id, date=date(2026, 1, 1), amount=Decimal("1.00"), description="back", status="uncategorized"))
+        other.commit()
+
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "undo_conflict"
+    assert txn_row(db, txn["id"]).description == "back"
+
+
+def test_undo_of_a_rule_delete_reinserts_it_with_the_old_id(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    food = create_category(client, jwt, "Kiosk")
+    rule = client.post(f"{RULES}/", headers=auth(jwt), json={"name": "coffee", "pattern": "cof", "match_type": "exact", "category_id": food["id"], "priority": 5}).json()
+    assert client.delete(f"{RULES}/{rule['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "rule.delete")
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    row = db.get(Rule, rule["id"])
+    db.refresh(row)
+    assert row is not None and row.user_id == writer.user.id
+    assert agent_writes.capture_rule(row) == entry.before
+    assert (row.name, row.pattern, row.match_type.value, row.category_id, row.priority) == ("coffee", "cof", "exact", food["id"], 5)
+
+
+def test_undo_of_a_rule_create_deletes_it_and_conflicts_when_edited(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    food = create_category(client, jwt, "Kiosk")
+    rule = client.post(f"{RULES}/", headers=writer.headers, json={"name": "coffee", "pattern": "cof", "category_id": food["id"]}).json()
+    entry = entry_by_action(db, writer.token.id, "rule.create")
+    assert client.patch(f"{RULES}/{rule['id']}", headers=auth(jwt), json={"priority": 9}).status_code == 200
+
+    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    assert db.get(Rule, rule["id"]) is not None
+
+    assert client.patch(f"{RULES}/{rule['id']}", headers=auth(jwt), json={"priority": 0}).status_code == 200
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+    db.expire_all()
+    assert db.get(Rule, rule["id"]) is None
+
+
+def test_undo_of_a_budget_delete_reinserts_it_with_the_old_id(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    food = create_category(client, jwt, "Kiosk")
+    budget = client.post(f"{BUDGETS}/", headers=auth(jwt), json={"category_id": food["id"], "amount": "200.00"}).json()
+    assert client.delete(f"{BUDGETS}/{budget['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "budget.delete")
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    db.expire_all()
+    row = db.get(Budget, budget["id"])
+    assert row is not None and (row.user_id, row.category_id, str(row.amount)) == (writer.user.id, food["id"], "200.00")
+    assert agent_writes.capture_budget(row) == entry.before
+
+
+def test_undo_of_a_budget_delete_conflicts_when_another_budget_took_the_place(client, make_user, db):
+    """The unique constraint (user_id, category_id): a budget for that category exists again, so the restore conflicts."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    food = create_category(client, jwt, "Kiosk")
+    budget = client.post(f"{BUDGETS}/", headers=auth(jwt), json={"category_id": food["id"], "amount": "200.00"}).json()
+    assert client.delete(f"{BUDGETS}/{budget['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "budget.delete")
+    other = client.post(f"{BUDGETS}/", headers=auth(jwt), json={"category_id": food["id"], "amount": "50.00"}).json()
+
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409 and response.json()["code"] == "undo_conflict", response.text
+    db.expire_all()
+    assert db.get(Budget, budget["id"]) is None and db.get(Budget, other["id"]) is not None
+    assert undo_rows(db, writer.user.id) == []
+
+
+def test_undo_of_a_budget_create_deletes_it(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    food = create_category(client, jwt, "Kiosk")
+    budget = client.post(f"{BUDGETS}/", headers=writer.headers, json={"category_id": food["id"], "amount": "200.00"})
+    assert budget.status_code == 201, budget.text
+    entry = entry_by_action(db, writer.token.id, "budget.create")
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    db.expire_all()
+    assert db.get(Budget, budget.json()["id"]) is None
+    assert client.get(f"{BUDGETS}/", headers=auth(jwt)).json() == []
+
+
+def test_undo_of_a_preset_delete_reinserts_it_with_the_old_id(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    preset = client.post(f"{PRESETS}/", headers=auth(jwt), json={"name": "bank", "profile": {"delimiter": ";"}}).json()
+    assert client.delete(f"{PRESETS}/{preset['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "preset.delete")
+    assert entry.before == {"name": "bank", "profile": preset["profile"], "is_default": False}
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    db.expire_all()
+    row = db.get(CSVPreset, preset["id"])
+    assert row is not None and (row.user_id, row.name, row.profile, row.is_default) == (writer.user.id, "bank", preset["profile"], False)
+
+
+def test_undo_of_a_preset_delete_conflicts_when_the_name_is_taken(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    preset = client.post(f"{PRESETS}/", headers=auth(jwt), json={"name": "bank", "profile": {}}).json()
+    assert client.delete(f"{PRESETS}/{preset['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "preset.delete")
+    other = client.post(f"{PRESETS}/", headers=auth(jwt), json={"name": "bank", "profile": {}}).json()
+
+    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+
+    db.expire_all()
+    assert db.get(CSVPreset, preset["id"]) is None and db.get(CSVPreset, other["id"]) is not None
+
+
+def test_undo_of_a_preset_create_deletes_it(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    preset = client.post(f"{PRESETS}/", headers=writer.headers, json={"name": "bank", "profile": {"delimiter": ";"}})
+    assert preset.status_code == 201, preset.text
+    entry = entry_by_action(db, writer.token.id, "preset.create")
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    db.expire_all()
+    assert db.get(CSVPreset, preset.json()["id"]) is None
+
+
+def test_undo_of_a_category_delete_reinserts_it_with_the_old_id_and_name(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    created = client.post(f"{CATEGORIES}/", headers=auth(jwt), json={"name": "Kiosk", "color": "#123456", "icon": "shop", "is_income": True}).json()
+    assert client.delete(f"{CATEGORIES}/{created['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "category.delete")
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    db.expire_all()
+    row = db.get(Category, created["id"])
+    assert row is not None and row.user_id == writer.user.id
+    assert agent_writes.capture_category(row) == entry.before == {"name": "Kiosk", "color": "#123456", "icon": "shop", "is_income": True, "is_default": False}
+    served = client.get(f"{CATEGORIES}/{created['id']}", headers=auth(jwt))
+    assert served.status_code == 200 and served.json()["name"] == "Kiosk"
+
+
+def test_undo_of_a_category_delete_conflicts_when_the_name_is_taken(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    created = client.post(f"{CATEGORIES}/", headers=auth(jwt), json={"name": "Kiosk"}).json()
+    assert client.delete(f"{CATEGORIES}/{created['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "category.delete")
+    other = client.post(f"{CATEGORIES}/", headers=auth(jwt), json={"name": "Kiosk"}).json()
+
+    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+
+    db.expire_all()
+    assert db.get(Category, created["id"]) is None and db.get(Category, other["id"]) is not None
+
+
+def test_undo_of_a_category_delete_restores_category_rules_budget_and_links(client, make_user, db):
+    """The unit of a category delete: the category, its rules, its budget and the links of a categorized and an
+    ignored transaction all come back; the ignored one keeps its status, the categorized one its old one."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    drinks = create_category(client, jwt, "Drinks")
+    categorized = manual(client, jwt, date="2026-01-05", description="beer", category_id=drinks["id"])
+    ignored = manual(client, jwt, date="2026-01-06", description="wine", category_id=drinks["id"])
+    assert client.patch(f"{TXNS}/{ignored['id']}", headers=auth(jwt), json={"status": "ignored"}).status_code == 200
+    rule = client.post(f"{RULES}/", headers=auth(jwt), json={"name": "beer", "pattern": "bee", "category_id": drinks["id"], "priority": 3}).json()
+    budget = client.post(f"{BUDGETS}/", headers=auth(jwt), json={"category_id": drinks["id"], "amount": "100.00"}).json()
+    before = {t["id"]: agent_writes.capture_transaction(txn_row(db, t["id"])) for t in (categorized, ignored)}
+
+    assert client.delete(f"{CATEGORIES}/{drinks['id']}", headers=writer.headers).status_code == 204
+
+    unit = agent_rows(db, writer.token.id)
+    assert [r.action for r in unit] == ["category.delete", "transaction.update", "transaction.update", "rule.delete", "budget.delete"]
+    assert txn_row(db, ignored["id"]).status.value == "ignored" and txn_row(db, ignored["id"]).category_id is None
+
+    # Undo from the middle of the unit: the unit counts as a whole.
+    response = undo(client, jwt, unit[2].id)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"undone": 1, "skipped": 0}
+    db.expire_all()
+    category = db.get(Category, drinks["id"])
+    assert category is not None and category.name == "Drinks"
+    restored_rule, restored_budget = db.get(Rule, rule["id"]), db.get(Budget, budget["id"])
+    assert restored_rule is not None and agent_writes.capture_rule(restored_rule) == unit[3].before
+    assert restored_budget is not None and agent_writes.capture_budget(restored_budget) == unit[4].before
+    assert {i: agent_writes.capture_transaction(txn_row(db, i)) for i in before} == before
+    assert (txn_row(db, categorized["id"]).category_id, txn_row(db, categorized["id"]).status.value) == (drinks["id"], "categorized")
+    assert (txn_row(db, ignored["id"]).category_id, txn_row(db, ignored["id"]).status.value) == (drinks["id"], "ignored")
+    marked, = undo_rows(db, writer.user.id)
+    assert (marked.resource_id, marked.after) == (str(unit[0].id), {"undone_entry_ids": [r.id for r in unit]})
+    markers = {(r.undone_by_entry_id, r.undone_at) for r in agent_rows(db, writer.token.id)}
+    assert markers == {(marked.id, unit[0].undone_at)} and unit[0].undone_at is not None
+    assert client.get(f"{BUDGETS}/", headers=auth(jwt)).status_code == 200
+    assert client.get(f"{CATEGORIES}/{drinks['id']}", headers=auth(jwt)).json()["transaction_count"] == 2
+
+
+def test_undo_of_a_category_delete_conflicts_when_a_link_changed_since(client, make_user, db):
+    """The user re-categorized one of the unlinked transactions: the whole unit conflicts, the category stays gone."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    drinks = create_category(client, jwt, "Drinks")
+    other = create_category(client, jwt, "Kiosk")
+    txn = manual(client, jwt, date="2026-01-05", description="beer", category_id=drinks["id"])
+    assert client.delete(f"{CATEGORIES}/{drinks['id']}", headers=writer.headers).status_code == 204
+    unit = agent_rows(db, writer.token.id)
+    assert client.patch(f"{TXNS}/{txn['id']}", headers=auth(jwt), json={"category_id": other["id"]}).status_code == 200
+
+    response = undo(client, jwt, unit[0].id)
+
+    assert response.status_code == 409 and response.json()["code"] == "undo_conflict", response.text
+    db.expire_all()
+    assert db.get(Category, drinks["id"]) is None
+    assert txn_row(db, txn["id"]).category_id == other["id"]
+    assert undo_rows(db, writer.user.id) == []
+
+
+def test_undo_of_a_category_create_conflicts_when_something_references_it(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    created = client.post(f"{CATEGORIES}/", headers=writer.headers, json={"name": "Kiosk"}).json()
+    entry = entry_by_action(db, writer.token.id, "category.create")
+    txn = manual(client, jwt, category_id=created["id"])
+
+    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    assert db.get(Category, created["id"]) is not None and txn_row(db, txn["id"]).category_id == created["id"]
+
+    assert client.patch(f"{TXNS}/{txn['id']}", headers=auth(jwt), json={"category_id": None, "status": "uncategorized"}).status_code == 200
+    rule = client.post(f"{RULES}/", headers=auth(jwt), json={"name": "x", "pattern": "x", "category_id": created["id"]}).json()
+    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    assert client.delete(f"{RULES}/{rule['id']}", headers=auth(jwt)).status_code == 204
+    budget = client.post(f"{BUDGETS}/", headers=auth(jwt), json={"category_id": created["id"], "amount": "1.00"}).json()
+    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    assert client.delete(f"{BUDGETS}/{budget['id']}", headers=auth(jwt)).status_code == 204
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    db.expire_all()
+    assert db.get(Category, created["id"]) is None
+
+
+def test_undo_of_a_category_update_writes_the_name_back(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    kiosk = create_category(client, jwt, "Kiosk")
+    assert client.patch(f"{CATEGORIES}/{kiosk['id']}", headers=writer.headers, json={"name": "Späti", "color": "#abcdef", "is_income": True}).status_code == 200
+    entry = entry_by_action(db, writer.token.id, "category.update")
+    txn = manual(client, jwt, category_id=kiosk["id"])
+
+    assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
+
+    db.expire_all()
+    row = db.get(Category, kiosk["id"])
+    assert (row.name, row.color, row.icon, row.is_income, row.is_default) == ("Kiosk", "#6b7280", None, False, False)
+    assert agent_writes.capture_category(row) == entry.before
+    assert txn_row(db, txn["id"]).category_id == kiosk["id"]
+
+
+# ── Who and what ──────────────────────────────────────────────────────────────
+
+
+def test_undo_of_an_import_start_is_not_undoable(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]], headers=writer.headers)
+    entry = entry_by_action(db, writer.token.id, "import.start")
+    assert (entry.resource_type, entry.before, entry.after) == ("import_job", None, {"filename": "export.csv"})
+
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": "This entry cannot be undone.", "code": "not_undoable", "request_id": response.headers["X-Request-ID"]}
+    assert undo_rows(db, writer.user.id) == []
+    assert agent_rows(db, writer.token.id)[0].undone_at is None
+    assert len(client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"]) == 1
+
+
+def test_an_audit_undo_entry_is_not_undoable(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, food, entry = categorized_pair(client, jwt, db, writer)
+    assert undo(client, jwt, entry.id).status_code == 200
+    marked, = undo_rows(db, writer.user.id)
+
+    response = undo(client, jwt, marked.id)
+
+    assert response.status_code == 422 and response.json()["code"] == "not_undoable", response.text
+    assert len(undo_rows(db, writer.user.id)) == 1
+
+
+def test_an_unknown_id_answers_404(client, make_user, db):
+    _, jwt = make_user()
+
+    for target in (1, 999_999):
+        response = undo(client, jwt, target)
+        assert response.status_code == 404, response.text
+        # An ApiError (code and request id next to the detail), like every machine-readable answer of the app.
+        assert response.json() == {"detail": "Entry not found.", "code": "not_found", "request_id": response.headers["X-Request-ID"]}
+
+
+def test_the_id_of_another_user_answers_404(client, make_user, db):
+    email, jwt = make_user()
+    _, other_jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, food, entry = categorized_pair(client, jwt, db, writer)
+
+    response = undo(client, other_jwt, entry.id)
+
+    assert response.status_code == 404 and response.json()["detail"] == "Entry not found.", response.text
+    assert txn_row(db, txn["id"]).category_id == food["id"]
+    assert undo_rows(db, writer.user.id) == []
+
+
+def test_an_agent_token_answers_403_on_both_routes(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, food, entry = categorized_pair(client, jwt, db, writer)
+
+    one = client.post(f"{API}/audit/{entry.id}/undo", headers=writer.headers)
+
+    assert one.status_code == 403, one.text
+    assert one.json()["detail"] == "Not allowed with an agent token."
+    assert txn_row(db, txn["id"]).category_id == food["id"]
+
+
+def test_an_entry_of_the_user_is_not_undoable(client, make_user, db):
+    """The caller's own token.create entry exists and is theirs: not a 404, and not undoable in principle."""
+    email, jwt = make_user()
+    created = client.post(f"{API}/tokens/", headers=auth(jwt), json={"name": "cli", "scopes": ["read"], "password": PASSWORD})
+    assert created.status_code == 201, created.text
+    own = [e for e in listing(client, jwt) if e["actor"] == "user"]
+    assert len(own) == 1
+
+    response = undo(client, jwt, own[0]["id"])
+
+    assert response.status_code == 422 and response.json()["code"] == "not_undoable", response.text
+
+
+def test_undo_takes_no_body_and_a_non_numeric_id_is_the_frameworks_422(client, make_user, db):
+    _, jwt = make_user()
+    response = client.post(f"{API}/audit/not-a-number/undo", headers=auth(jwt))
+    assert response.status_code == 422 and response.json()["detail"][0]["loc"] == ["path", "entry_id"], response.text
+
+
+# ── Concurrency ───────────────────────────────────────────────────────────────
+
+
+def test_undo_waits_for_a_write_of_the_same_token(client, make_user, db):
+    """A write of the token is held between its count and its write on the very row the undo compares; the undo
+    arrives behind it and must wait for the token's row lock, then judge the committed row (edited: a conflict).
+    Without the lock it read the stale row, restored it and let the agent's write land on top: 200 and a mess."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+    txn, food, entry = categorized_pair(client, jwt, db, writer)
+
+    with a_held_after_its_count() as rendezvous:
+        a_thread, a = request_in_thread(lambda: client.patch(f"{TXNS}/{txn['id']}", headers=writer.headers, json={"description": "Tea"}))
+        assert rendezvous.a_counted.wait(TIMEOUT), "the agent's write never reached its count"
+        u_thread, u = request_in_thread(lambda: client.post(f"{API}/audit/{entry.id}/undo", headers=auth(jwt)))
+        try:
+            wait_for_lock_waiters(1)
+            assert "response" not in u, "the undo answered while the agent's write was still uncommitted"
+        finally:
+            rendezvous.release_a.set()
+        a_thread.join(TIMEOUT)
+        u_thread.join(TIMEOUT)
+        assert not a_thread.is_alive() and not u_thread.is_alive(), "a request did not finish"
+
+    assert a["response"].status_code == 200, a["response"].text
+    assert u["response"].status_code == 409, u["response"].text
+    assert u["response"].json() == {
+        "detail": f"Entry {entry.id} cannot be undone: the row changed since.",
+        "code": "undo_conflict",
+        "request_id": u["response"].headers["X-Request-ID"],
+    }
+    row = txn_row(db, txn["id"])
+    assert (row.description, row.category_id, row.status.value) == ("Tea", food["id"], "categorized")
+    assert [r.action for r in agent_rows(db, writer.token.id)] == ["transaction.categorize", "transaction.update"]
+    assert undo_rows(db, writer.user.id) == []

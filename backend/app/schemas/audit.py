@@ -18,3 +18,11 @@ class AuditEntryResponse(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class UndoResult(BaseModel):
+    """What an undo did: units undone, and units skipped because they were already undone or cannot be undone
+    in principle (counted in units, for one unit and for undo-since alike)."""
+
+    undone: int
+    skipped: int
