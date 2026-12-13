@@ -24,15 +24,18 @@ def _amount_fits_column(value: Decimal | None) -> Decimal | None:
     if value is None:
         return value
     try:
-        # copy_abs() does no context arithmetic: abs() would itself overflow the
-        # decimal context for a huge exponent such as 1E+1000000 and answer 500.
-        too_large = value.copy_abs() >= AMOUNT_COLUMN_LIMIT
-    except ArithmeticError as exc:  # a non-finite value never gets this far, but never a 500
+        # Quantise first, safely inside the decimal context or not at all: a
+        # value with a huge exponent cannot be rounded to two places and is
+        # refused below. copy_abs() is used for the bound because abs() would
+        # apply the context to such a value and overflow.
+        stored = value.quantize(Decimal("0.01"))
+    except ArithmeticError as exc:
         raise ValueError(AMOUNT_TOO_LARGE) from exc
-    if too_large:
+    # The bound is checked on the stored value: "9999999999.999..." is below the
+    # limit before rounding and above it afterwards.
+    if stored.copy_abs() >= AMOUNT_COLUMN_LIMIT:
         raise ValueError(AMOUNT_TOO_LARGE)
-    # Safe to quantise: the bound keeps the value far below the context precision.
-    return value.quantize(Decimal("0.01"))
+    return stored
 
 
 class TransactionBase(BaseModel):
