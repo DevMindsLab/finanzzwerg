@@ -23,7 +23,8 @@ PATH_TOKEN = re.compile(r"(?<!app)/api(?:/[A-Za-z0-9_.*\-\[\]{}<>]+)*/?")
 SCOPE_TOKEN = re.compile(r"`(read|propose|write:[a-z]+)`")
 EXPORT_CAP_DOCUMENTED = re.compile(r"Export exceeds the limit of \d+ rows\. Narrow the filter\.")
 EXPORT_CAP_TEMPLATE = "Export exceeds the limit of {row_limit} rows. Narrow the filter."
-SCOPE_REFUSAL = "Only the read scope is available so far."
+PROPOSE_REFUSAL = "The propose scope is not available before milestone M3."
+READ_ONLY_REFUSAL = "Only the read scope is available so far."
 
 
 def _normalize(path: str) -> str:
@@ -78,9 +79,12 @@ def test_documented_error_texts_match_the_source():
     guide = GUIDE.read_text(encoding="utf-8")
     source = _app_source()
 
-    assert AVAILABLE_SCOPES == ["read"]
-    assert SCOPE_REFUSAL in guide
-    assert SCOPE_REFUSAL in source
+    assert AVAILABLE_SCOPES == ["read", "write:transactions", "write:rules", "write:categories", "write:budgets", "write:imports"]
+    assert PROPOSE_REFUSAL in guide
+    assert PROPOSE_REFUSAL in source
+    # The M1 refusal went with the scopes it described: neither the guide nor the source may carry it on.
+    assert READ_ONLY_REFUSAL not in guide
+    assert READ_ONLY_REFUSAL not in source
 
     export_cap = _export_too_large_detail(EXPORT_ROW_LIMIT)
     assert export_cap == f"Export exceeds the limit of {EXPORT_ROW_LIMIT} rows. Narrow the filter."

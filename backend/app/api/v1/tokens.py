@@ -13,8 +13,10 @@ from app.services.token_service import normalize_scopes, token_service
 
 router = APIRouter()
 
-# This milestone lets a token read only; the propose and write scopes open with later ones.
-AVAILABLE_SCOPES = ["read"]
+# What a token can be granted since M2: read and the five write scopes. `propose` is a known scope
+# that opens with M3; until then it is refused with PROPOSE_REFUSAL, like any scope not in this list.
+AVAILABLE_SCOPES = ["read", "write:transactions", "write:rules", "write:categories", "write:budgets", "write:imports"]
+PROPOSE_REFUSAL = "The propose scope is not available before milestone M3."
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -54,15 +56,18 @@ def _checked_limits(value: dict | None) -> dict | None:
 
 
 def _granted_scopes(scopes: list[str]) -> list[str]:
-    """Normalized scopes this milestone can grant: read only, so far. Anything else is a 422 with a plain-string detail."""
+    """Normalized scopes a token can be granted today: read and the write scopes of AVAILABLE_SCOPES.
+
+    normalize_scopes judges the list itself (known names, read present) and its message is the 422;
+    what it lets through and this milestone does not grant is `propose`, refused with PROPOSE_REFUSAL.
+    Both are plain-string details, like the limits.
+    """
     try:
         normalized = normalize_scopes(scopes)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     if not set(normalized) <= set(AVAILABLE_SCOPES):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Only the read scope is available so far."
-        )
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=PROPOSE_REFUSAL)
     return normalized
 
 

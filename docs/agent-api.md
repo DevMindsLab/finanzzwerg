@@ -1,6 +1,6 @@
 # Agent API guide
 
-For engineers wiring a script or an LLM agent to Finanzzwerg, and for the agent itself. The OpenAPI document is the reference for every field and parameter; this guide adds what it cannot express. Every statement here is backed by the code under `backend/app` (the file is named where it matters). Agent permissions roll out in milestones: **M1 (current) is read-only**; later milestones add proposals (M3) and scoped writes.
+For engineers wiring a script or an LLM agent to Finanzzwerg, and for the agent itself. The OpenAPI document is the reference for every field and parameter; this guide adds what it cannot express. Every statement here is backed by the code under `backend/app` (the file is named where it matters). Agent permissions roll out in milestones: **M2 (current) grants `read` and the five `write:*` scopes**, held to limits and audited; proposals (`propose`) follow with M3.
 
 ## 1. Overview
 
@@ -15,7 +15,7 @@ Finanzzwerg is a self-hosted personal finance tracker: CSV imports become transa
 
 The document, both UIs, `/health`, register and login need no credential; everything else does. Request and response bodies are JSON in UTF-8; the only non-JSON response is the CSV export. Amounts, dates and ids follow section 4.
 
-Two actors use the API: the **user** (browser, session JWT, may do everything) and an **agent** (API token, held to the token's scopes by a guard on every router but auth). **Milestone M1, the current one, lets an agent token only read.** `propose` and the `write:*` scopes exist as names, but no token can hold them: `POST /api/v1/tokens/` answers 422 `Only the read scope is available so far.` Sections 7 and 8 therefore describe writes for scripts that hold a *session* token.
+Two actors use the API: the **user** (browser, session JWT, may do everything) and an **agent** (API token, held to the token's scopes by a guard on every router but auth). **Milestone M2, the current one, lets an agent token write within its scopes**: `read` and the five `write:*` scopes can be granted (`POST /api/v1/tokens/`), every write is held to the token's limits and leaves an audit row the user can undo (sections 7 to 10). `propose` opens with M3: a token that asks for it is refused with 422 `The propose scope is not available before milestone M3.`
 
 ## 2. Authentication
 
@@ -64,7 +64,7 @@ How the guard decides (`scope_guard` in `backend/app/api/scopes.py`): a user ses
 | `imports`, `presets` | `write:imports` |
 | `proposals` (not built yet) | `propose` |
 
-**Milestone M1 (current): only `read` can be granted.** `propose` and every `write:*` are reserved names; no token holds them. `POST /api/v1/tokens/` refuses any other scope set with 422 `Only the read scope is available so far.` An unknown scope answers `Unknown scopes: <name>.`; a non-empty set without `read` answers `Every token needs the 'read' scope.`; an empty list is a request validation error (the list-shaped 422). Consequently every non-read request of an agent outside the never-list is a 403 `Token lacks scope '…'` today.
+**Milestone M2 (current): `read` and every `write:*` scope can be granted.** `propose` stays a reserved name until M3: `POST /api/v1/tokens/` and `PATCH /api/v1/tokens/{token_id}` answer 422 `The propose scope is not available before milestone M3.` for a set that names it. An unknown scope answers `Unknown scopes: <name>.`; a non-empty set without `read` answers `Every token needs the 'read' scope.`; an empty list is a request validation error (the list-shaped 422). A token without the scope of a path's prefix answers 403 `Token lacks scope '…'`.
 
 ## 4. Conventions
 
@@ -154,7 +154,7 @@ Cap: 50 000 matching rows. Above it the request is refused with 413 `Export exce
 
 ## 7. Writing data as the user (session token)
 
-Nothing in this section works with an agent token in M1 (403).
+An agent token needs the `write:transactions` scope for everything in this section (section 3); its writes are held to its limits and leave an audit row.
 
 **Manual transaction** — `POST /api/v1/transactions/` with `date`, `amount`, `description` (1..500 characters after trimming) and an optional `category_id` (one of your own categories, otherwise 404 `Category not found.`). The 201 response is the transaction: `status` is `categorized` when a category was given, else `uncategorized`; `import_job_id` and `raw_data` are null. Amount rules — send a decimal string with two places:
 
