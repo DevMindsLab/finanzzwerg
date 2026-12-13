@@ -9,7 +9,7 @@ Finanzzwerg is a self-hosted personal finance tracker: CSV imports become transa
 | What | Where |
 |---|---|
 | Base path | `/api/v1` |
-| OpenAPI 3.1 document | `/api/openapi.json` |
+| OpenAPI 3.1 document | `/api/openapi.json`; every operation carries a summary and an operation id in the form `<resource>_<action>` (`transactions_list`, `tokens_create`), which client generators turn into method names |
 | Swagger UI, ReDoc | `/api/docs`, `/api/redoc` |
 | Health | `GET /health` → `{"status": "ok", "version": "<app version>"}` |
 
@@ -29,9 +29,10 @@ Every request carries the credential in the `Authorization` header as a bearer t
 | Revocation | none per session: stateless HS256. They stop working with a new `SECRET_KEY`, or when the account is deleted or deactivated (401 `User not found or inactive.`) | `DELETE /api/v1/tokens/{token_id}`, at once; repeating it answers 204 |
 | Rights | everything | the token's scopes (section 3) |
 
-- Agent tokens — `POST /api/v1/tokens/` body: `name` (1..100 characters), `scopes`, optional `expires_in_days`, `password` (the user's password, asked again). The 201 response is the token listing plus **`token`, the secret**: `fzw_` followed by 40 characters `[A-Za-z0-9_-]`. It is shown exactly this once; only its SHA-256 hash is stored. `GET /api/v1/tokens/` lists `id`, `name`, `prefix` (the first 8 characters), `scopes`, `created_at`, `last_used_at`, `expires_at`, `revoked_at` — never the secret.
+- Agent tokens — `POST /api/v1/tokens/` body: `name` (1..100 characters after trimming), `scopes` (1..20 entries), optional `expires_in_days` (a JSON integer, 1..3650; `"90"` and `90.0` are refused), `password` (the user's password, asked again). The 201 response is the token listing plus **`token`, the secret**: `fzw_` followed by 40 characters `[A-Za-z0-9_-]`. It is shown exactly this once; only its SHA-256 hash is stored. `GET /api/v1/tokens/` lists `id`, `name`, `prefix` (the first 8 characters), `scopes`, `created_at`, `last_used_at`, `expires_at`, `revoked_at` — never the secret.
 - `last_used_at` is refreshed at most once a minute: a hint, not an audit trail.
-- A wrong password answers 400 `Wrong password.` (checked before the scopes).
+- A wrong password answers 400 `Wrong password.` (checked before the scopes). Revoking answers 204; of two requests that race only the one that revoked the token writes the audit entry.
+- **Passwords** (register, and the change through `PATCH /api/v1/auth/me`): at least 8 characters, at most 72 bytes in UTF-8, no NUL byte; otherwise 422. Signing in is not restricted by this, so an existing account stays reachable.
 
 | Status | Meaning | `detail` you will see |
 |---|---|---|
@@ -164,13 +165,13 @@ Nothing in this section works with an agent token in M1 (403).
 | absolute value 10000000000 or more | 422 `Amount must be below 9999999999.99.` |
 | `-12.5`, `-12`, `1E+2`, or a JSON number | accepted and stored with two places |
 
-**Duplicate detection** relies on the SHA-256 hash of `date|amount|description` (description trimmed and lower-cased) over the amount as the CSV parser read it; a later import of the same row skips it as a duplicate. Only the manual create path quantises the amount to two places before hashing. Two limitations: the hash is not checked when you post manually, so posting the same body twice creates two transactions; and a CSV amount with another number of decimals than two (`12.5` instead of `12.50`) hashes differently and is imported as a second transaction. Updating date, amount or description does not recompute the hash.
+**Duplicate detection** relies on the SHA-256 hash of `date|amount|description` (description trimmed and lower-cased) over the amount as the CSV parser read it; a later import of the same row skips it as a duplicate. Only the manual create path quantises the amount to two places before hashing. Two limitations: the hash is not checked when you post manually, so posting the same body twice creates two transactions; and a CSV amount with another number of decimals than two (`12.5` instead of `12.50`) hashes differently and is imported as a second transaction. Editing date, amount or description recomputes the hash of a row that was entered by hand (from the stored values), so the edited row is what a later import skips; an imported row keeps its hash whatever is edited, so a re-import of its file still skips it.
 
 **Categorise one** — `POST /api/v1/transactions/{txn_id}/categorize` with `category_id`: sets the category and `status=categorized` (on an `ignored` transaction too). With `"create_rule": true` and `rule_pattern` (1..200 characters) it also creates an active `substring` rule named `Auto: <first 80 characters of the pattern>` with priority 0 — after the transaction was updated, and without running it over other transactions. `rule_pattern` without `create_rule` is ignored; `create_rule` without `rule_pattern` creates nothing.
 
 **Bulk** — `POST /api/v1/transactions/bulk-categorize` with `{"transaction_ids": [...], "category_id": N}` → `{"updated": N}`. 1..1000 ids (422 above). Ids of other users are skipped and not counted; `ignored` transactions are set to `categorized` like any other.
 
-**Edit, delete** — `PATCH /api/v1/transactions/{txn_id}` accepts `date`, `amount`, `description`, `category_id` (null unlinks) and `status`; the amount rules above apply, except that zero is allowed. `DELETE /api/v1/transactions/{txn_id}` answers 204. Rules, categories, budgets and presets are written through their collections (sections 3 and 5). There: default categories cannot be deleted (400 `Default categories cannot be deleted.`); deleting a category unlinks its transactions (`categorized` ones go back to the inbox), deletes its rules and its budgets; budgets and presets are updated with `PUT`, not `PATCH`; duplicate names answer 409 (`Category '<name>' already exists.`, `A budget for this category already exists.`, `A preset named '<name>' already exists.`). No write in this section is audited today (section 10).
+**Edit, delete** — `PATCH /api/v1/transactions/{txn_id}` accepts `date`, `amount`, `description`, `category_id` (null unlinks) and `status`; the amount rules above apply, zero refused like on create. `DELETE /api/v1/transactions/{txn_id}` answers 204. Rules, categories, budgets and presets are written through their collections (sections 3 and 5). There: default categories cannot be deleted (400 `Default categories cannot be deleted.`); deleting a category unlinks its transactions (`categorized` ones go back to the inbox), deletes its rules and its budgets; budgets and presets are updated with `PUT`, not `PATCH`; duplicate names answer 409 (`Category '<name>' already exists.`, `A budget for this category already exists.`, `A preset named '<name>' already exists.`). No write in this section is audited today (section 10).
 
 ## 8. Imports (session token)
 
@@ -189,14 +190,14 @@ Nothing in this section works with an agent token in M1 (403).
 
 **Duplicates:** a row is skipped when its hash (section 7) occurs earlier in the file or already exists among the user's transactions — from an earlier import or a manual entry with the same date, two-decimal amount and description. The hash is over the amount as the parser normalised it, decimal places kept: `12.5` and `12.50` differ.
 
-**Errors live in `error_message` of the job**, not in the upload response. Rows that fail to parse are skipped and reported: if at least one row parsed, the job completes with `N row(s) skipped: <first 3 errors>`; if nothing parsed, `status` is `failed` with the first 5 errors joined by `; `. An unexpected exception gives `failed` with the exception text. All are cut at 1000 characters. The active rules run over the new rows (`inbox` semantics). `DELETE /api/v1/imports/` removes the job history; the transactions stay.
+**Errors live in `error_message` of the job**, not in the upload response. Rows that fail to parse, or whose amount the column cannot hold (`Row N: Amount must be below 9999999999.99.`), are skipped and reported: if at least one row was imported or skipped, the job completes with `N row(s) skipped: <first 3 errors>`; if no row parsed at all, `status` is `failed` with the first 5 errors joined by `; `. A file in which every row is refused for its amount therefore completes with zero processed rows and the reasons in `error_message`. The job stores the file's name without any path. An unexpected exception gives `failed` with the exception text. All are cut at 1000 characters. The active rules run over the new rows (`inbox` semantics). `DELETE /api/v1/imports/` removes the job history; the transactions stay.
 
 ## 9. Errors
 
 | Shape | When |
 |---|---|
 | `{"detail": "<text>"}` | every domain error: 400, 401, 403, 404, 409, 413 and the 422s raised by the services |
-| `{"detail": [{"type", "loc", "msg", "input", "ctx"}]}` | request validation errors (422): FastAPI's list, `loc` such as `["body", "amount"]` or `["query", "sort"]` |
+| `{"detail": [{"type", "loc", "msg", "input", "ctx"}]}` | request validation errors (422): FastAPI's list, `loc` such as `["body", "amount"]` or `["query", "sort"]`. `input` is left out where it could betray a secret: for a rejected field named password, token, secret or the like, for such keys inside an echoed body, and for a body that is not a JSON object (a form post, broken JSON) |
 | `{"detail": "Internal Server Error.", "code": "internal_error", "request_id": "…"}` | unhandled exception (500); the traceback is logged with the request id |
 
 - **`code`** is an optional machine-readable string next to `detail`. Today only the 500 shape carries it: the `ApiError` class exists (`backend/app/api/errors.py`) but no endpoint raises it. Branch on the status code and `detail` for now.
