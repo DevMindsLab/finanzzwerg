@@ -172,7 +172,8 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
         removed_budgets = [(budget.id, capture_budget(budget))] if budget is not None else []
         check_daily_writes(session, ctx.token_id, token, 1 + len(unlinked) + len(removed) + len(removed_budgets))
         # The category was looked up under the lock; the user can still delete it in between, here. A delete that
-        # deleted nothing is the 404 of a missing row, and writes no entry (the transaction rolls back).
+        # deleted nothing is the 404 of a missing row, and writes no entry (the transaction rolls back). The service
+        # locks every row the delete reaches first, in the lock order (lock_order.py), then writes.
         if not category_service.delete(session, category_id, ctx.user.id):
             raise HTTPException(status_code=404, detail="Category not found.")
         # The service's bulk UPDATE bypasses the identity map: expire and read the rows fresh.

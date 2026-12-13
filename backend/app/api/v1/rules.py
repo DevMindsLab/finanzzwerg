@@ -16,10 +16,13 @@ APPLY_MODE_DOC = (
 )
 
 
-def _apply_rules(db: Session, user_id: int, apply_mode: ApplyMode, before_change: RuleApplyAudit | None = None) -> int:
+def _apply_rules(
+    db: Session, user_id: int, apply_mode: ApplyMode, before_change: RuleApplyAudit | None = None, *, targets_locked: bool = False
+) -> int:
+    """The engine's apply; `targets_locked` when the caller locked its targets before it touched a rule."""
     if apply_mode == "all":
-        return rule_service.reapply_all_rules(db, user_id, before_change=before_change)
-    return rule_service.apply_rules_to_transactions(db, user_id, before_change=before_change)
+        return rule_service.reapply_all_rules(db, user_id, before_change=before_change, targets_locked=targets_locked)
+    return rule_service.apply_rules_to_transactions(db, user_id, before_change=before_change, targets_locked=targets_locked)
 
 
 @router.get("/", response_model=list[RuleResponse], summary="List the user's rules", operation_id="rules_list")
@@ -55,12 +58,15 @@ def create_rule(
         return rule
     # Agents: the rule, the transactions the apply changes and their audit rows are one transaction.
     with agent_transaction(db, ctx) as session:
+        # The lock order (lock_order.py): the transactions the apply may change are locked before the rule is
+        # inserted — its category gets the database's key-share lock — and the apply changes them.
+        rule_service.lock_apply_targets(session, ctx.user.id, inbox_only=apply_mode == "inbox")
         try:
             rule = rule_service.create(session, data, ctx.user.id)
         except ValueError as exc:
             raise _unusable_pattern(exc)
         applied = RuleApplyAudit()
-        _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
+        _apply_rules(session, ctx.user.id, apply_mode, before_change=applied, targets_locked=True)
         # How far the apply reaches is known only now; still inside the transaction, before the commit.
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1 + len(applied.changes))
         audit_rows(session, ctx, request, "rule.create", "rule", [(rule.id, None, capture_rule(rule))])
@@ -101,6 +107,9 @@ def update_rule(
         _apply_rules(db, ctx.user.id, apply_mode)
         return rule
     with agent_transaction(db, ctx) as session:
+        # The lock order (lock_order.py): the transactions the apply may change are locked before the rule row
+        # is — the update of the rule and the apply took them the other way round, against an undo.
+        rule_service.lock_apply_targets(session, ctx.user.id, inbox_only=apply_mode == "inbox")
         rule = rule_service.get_by_id(session, rule_id, ctx.user.id)
         if not rule:
             raise HTTPException(status_code=404, detail="Rule not found.")
@@ -113,7 +122,7 @@ def update_rule(
         # An unchanged rule has no row of its own; what its re-apply changes still does.
         rule_rows = [(rule_id, before, after)] if after != before else []
         applied = RuleApplyAudit()
-        _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
+        _apply_rules(session, ctx.user.id, apply_mode, before_change=applied, targets_locked=True)
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), len(rule_rows) + len(applied.changes))
         audit_rows(session, ctx, request, "rule.update", "rule", rule_rows)
         audit_rows(session, ctx, request, "transaction.categorize", "transaction", applied.rows())

@@ -11,6 +11,10 @@ Supported match types:
   - REGEX:     case-insensitive regex search anywhere in the description
                (pattern.search, not a full match), each attempt bounded by
                REGEX_TIMEOUT_SECONDS
+
+Lock order (app/services/lock_order.py): an apply locks the transactions it may
+change before it writes any of them, and a rule that is created or updated with
+an apply is touched only after that lock (the routers call lock_apply_targets).
 """
 
 import logging
@@ -22,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.models.rule import MatchType, Rule
 from app.models.transaction import Transaction, TransactionStatus
 from app.schemas.rule import RuleCreate, RuleUpdate, validate_regex_pattern
+from app.services.lock_order import lock_rows
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +141,18 @@ class RuleService:
 
     # ── Bulk apply ───────────────────────────────────────────────────────────
 
+    def lock_apply_targets(self, db: Session, user_id: int, *, inbox_only: bool = True, transaction_ids: list[int] | None = None) -> None:
+        """Lock, in the lock order (lock_order.py), the transactions an apply may change. An apply locks them
+        first thing, and a rule that is created or updated with an apply is touched only after the router locked
+        them (the apply then runs with targets_locked): the first lock of a path that reaches two tables is the
+        one of the earlier table, so a rule update with its apply and an undo of a unit that spans both never
+        wait for each other. The set is the apply's own query."""
+        criteria = [Transaction.user_id == user_id]
+        criteria.append(Transaction.status == TransactionStatus.UNCATEGORIZED if inbox_only else Transaction.status != TransactionStatus.IGNORED)
+        if transaction_ids:
+            criteria.append(Transaction.id.in_(transaction_ids))
+        lock_rows(db, Transaction, *criteria)
+
     def apply_rules_to_transactions(
         self,
         db: Session,
@@ -143,16 +160,21 @@ class RuleService:
         transaction_ids: list[int] | None = None,
         *,
         before_change: Callable[[Transaction], None] | None = None,
+        targets_locked: bool = False,
     ) -> int:
         """Apply all active rules to uncategorized transactions for a user.
 
         `before_change`, when given, is called with each transaction right
         before it changes (the audit trail takes its "before" there).
+        `targets_locked`: the caller locked the targets already (lock_apply_targets), before it
+        touched a rule — the lock order of lock_order.py.
         """
         rules = self.get_all(db, user_id, active_only=True)
         if not rules:
             return 0
 
+        if not targets_locked:
+            self.lock_apply_targets(db, user_id, inbox_only=True, transaction_ids=transaction_ids)
         q = db.query(Transaction).filter(
             Transaction.user_id == user_id,
             Transaction.status == TransactionStatus.UNCATEGORIZED,
@@ -185,12 +207,15 @@ class RuleService:
         user_id: int,
         *,
         before_change: Callable[[Transaction], None] | None = None,
+        targets_locked: bool = False,
     ) -> int:
         """Apply all active rules to all transactions except ignored ones, overriding existing categorizations."""
         rules = self.get_all(db, user_id, active_only=True)
         if not rules:
             return 0
 
+        if not targets_locked:
+            self.lock_apply_targets(db, user_id, inbox_only=False)
         transactions = (
             db.query(Transaction)
             .filter(Transaction.user_id == user_id, Transaction.status != TransactionStatus.IGNORED)

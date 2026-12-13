@@ -1389,3 +1389,52 @@ def test_undo_since_skips_a_unit_undone_while_it_waited_for_the_token_lock(clien
     marked = undo_rows(db, writer.user.id)
     assert [m.resource_id for m in marked] == [str(second.id), str(first.id)]  # the single undo's, then the undo-since's
     assert [m.after for m in marked] == [{"undone_entry_ids": [second.id]}, {"undone_entry_ids": [first.id]}]
+
+
+def data_lock(table: str):
+    """The undo's lock on a table's rows (undo_service.lock_rows): the statement it is held after."""
+    return lambda statement: f"FROM {table}" in statement and "FOR UPDATE" in statement
+
+
+def user_update(statement: str) -> bool:
+    return "UPDATE transactions SET" in statement
+
+
+def test_an_undo_and_a_rule_update_with_its_apply_never_deadlock(client, make_user, db):
+    """The residual deadlock of the undo review: the undo locks its rows transactions first and rules after; a rule
+    update of another token with its apply (mode all) locked the rule first (its UPDATE) and the transaction then.
+    Held between the two, the cycle closed and PostgreSQL aborted one side with a 500.
+
+    One lock order now (services/lock_order.py): the rule update locks the transactions its apply may change
+    before it touches the rule, so it waits for the undo's lock on the transaction. The undo, held right after
+    that lock, is let go and finishes; the rule update then runs on the restored rule and transaction: both
+    answer, neither with a 500, and the committed state is the rule update's."""
+    email, jwt = make_user()
+    a, b = fresh_agent(db, email), fresh_agent(db, email)
+    kiosk, a_cat, other = (create_category(client, jwt, name) for name in ("Kiosk", "ZZ A", "ZZ Other"))
+    txn = manual(client, jwt, description="Coffee")
+    rule = client.post(f"{RULES}/", headers=auth(jwt), json={"name": "coffee", "pattern": "Cof", "category_id": kiosk["id"]}).json()
+    assert txn_row(db, txn["id"]).category_id == kiosk["id"]
+    # The unit: the rule's category changed to A's; its apply (mode all) moved the transaction with it.
+    assert client.patch(f"{RULES}/{rule['id']}", headers=a.headers, json={"category_id": a_cat["id"]}, params={"apply_mode": "all"}).status_code == 200
+    rows = agent_rows(db, a.token.id)
+    assert [r.action for r in rows] == ["rule.update", "transaction.categorize"]
+    assert txn_row(db, txn["id"]).category_id == a_cat["id"]
+
+    with held_after(data_lock("transactions"), lambda: undo(client, jwt, rows[0].id)) as (u, join):
+        # The undo holds the transaction's row; the other token's rule update (category ZZ Other, apply all) arrives.
+        b_thread, w = request_in_thread(
+            lambda: client.patch(f"{RULES}/{rule['id']}", headers=b.headers, json={"category_id": other["id"]}, params={"apply_mode": "all"})
+        )
+        join(b_thread)
+        wait_for_lock_waiters(1)  # it waits for the undo's lock on the transaction: transactions before rules
+        assert "response" not in w, "the rule update did not wait for the undo"
+
+    assert u["response"].status_code == 200, u["response"].text
+    assert u["response"].json() == {"undone": 1, "skipped": 0}
+    assert w["response"].status_code == 200, w["response"].text
+    db.expire_all()
+    assert (txn_row(db, txn["id"]).category_id, txn_row(db, txn["id"]).status.value) == (other["id"], "categorized")
+    assert db.get(Rule, rule["id"]).category_id == other["id"]
+    assert [m.resource_id for m in undo_rows(db, a.user.id)] == [str(rows[0].id)]
+    assert [r.action for r in agent_rows(db, b.token.id)] == ["rule.update", "transaction.categorize"]

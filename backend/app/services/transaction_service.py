@@ -19,6 +19,7 @@ from app.schemas.transaction import (
     TransactionResponseWithRaw,
     TransactionUpdate,
 )
+from app.services.lock_order import lock_rows
 
 
 class TransactionService:
@@ -236,7 +237,12 @@ class TransactionService:
         db.refresh(txn)
         return txn
 
-    def bulk_categorize(self, db: Session, data: BulkCategorize, user_id: int) -> int:
+    def bulk_categorize(self, db: Session, data: BulkCategorize, user_id: int, *, locked: bool = False) -> int:
+        # Lock order (lock_order.py): the rows of the request, ascending by id, before the one UPDATE that changes
+        # them — the order an undo locks transactions in, so the two never take the same rows in opposite orders.
+        # `locked`: an agent's request locked them before it read its before-states (the router).
+        if not locked:
+            lock_rows(db, Transaction, Transaction.user_id == user_id, Transaction.id.in_(data.transaction_ids))
         updated = (
             db.query(Transaction)
             .filter(Transaction.id.in_(data.transaction_ids), Transaction.user_id == user_id)
