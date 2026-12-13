@@ -198,9 +198,9 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
                   onClick={() => { setNameDraft(token.name); setEditingName(true); }}
                   title={t("agents.rename")}
                   aria-label={t("agents.rename")}
-                  className="p-1 rounded-md text-slate-400 hover:text-brand-600 dark:hover:text-brand-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                  className="p-1 rounded-md text-slate-500 hover:text-brand-600 dark:text-slate-400 dark:hover:text-brand-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
                 >
-                  <Pencil className="w-3.5 h-3.5" />
+                  <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
               )}
             </div>
@@ -274,12 +274,12 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
                   active
                     ? "bg-brand-50 dark:bg-brand-900/40 text-brand-700 dark:text-brand-200"
                     : "text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50",
-                  !candidate.unlocked && "opacity-60",
+                  !candidate.unlocked && "opacity-75",
                 )}
               >
                 <span className="block font-medium">{t(candidate.labelKey)}</span>
                 {!candidate.unlocked && (
-                  <span className="block text-xs font-normal text-amber-600 dark:text-amber-400">{t("agents.level_locked")}</span>
+                  <span className="block text-xs font-normal text-amber-700 dark:text-amber-400">{t("agents.level_locked")}</span>
                 )}
               </button>
             );
@@ -304,11 +304,11 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
         <div
           id={errorId}
           role="alert"
-          className="flex items-start justify-between gap-3 text-sm text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2"
+          className="flex items-start justify-between gap-3 text-sm text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2"
         >
           <p className="min-w-0">{cardError.message}</p>
           <button type="button" onClick={() => setCardError(null)} aria-label={t("common.close")} className="shrink-0 p-0.5 rounded hover:bg-rose-100 dark:hover:bg-rose-900 transition-colors">
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
       )}

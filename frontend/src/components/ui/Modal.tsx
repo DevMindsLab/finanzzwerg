@@ -134,7 +134,7 @@ export default function Modal({ isOpen, onClose, title, children, size = "md", f
           <button
             type="button"
             onClick={onClose}
-            className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors rounded-lg p-1 hover:bg-slate-100 dark:hover:bg-slate-700"
+            className="text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 transition-colors rounded-lg p-1 hover:bg-slate-100 dark:hover:bg-slate-700"
             aria-label={t("common.close")}
           >
             <X className="w-5 h-5" aria-hidden="true" />

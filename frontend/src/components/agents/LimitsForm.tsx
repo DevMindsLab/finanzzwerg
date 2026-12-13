@@ -210,14 +210,14 @@ export default function LimitsForm({ token, disabled }: { token: ApiToken; disab
       </div>
 
       {error && (
-        <p className="text-sm text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
+        <p role="alert" className="text-sm text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
           {error}
         </p>
       )}
 
       {(dirty || saving) && (
         <div className="flex items-center justify-between gap-2">
-          <p className="text-xs text-slate-500 dark:text-slate-400">{t("agents.limits_unsaved")}</p>
+          <p role="status" className="text-xs text-slate-500 dark:text-slate-400">{t("agents.limits_unsaved")}</p>
           <div className="flex gap-2">
             <Button variant="ghost" size="sm" onClick={reset} disabled={locked}>
               {t("agents.limits_reset")}

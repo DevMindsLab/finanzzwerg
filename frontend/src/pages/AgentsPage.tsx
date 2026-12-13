@@ -120,19 +120,20 @@ export default function AgentsPage() {
         {isLoading ? (
           <div className="card">
             <div className="flex items-center justify-center h-40">
-              <div className="animate-spin w-7 h-7 border-2 border-brand-600 border-t-transparent rounded-full" />
+              <div aria-hidden="true" className="animate-spin w-7 h-7 border-2 border-brand-600 border-t-transparent rounded-full" />
+              <span role="status" className="sr-only">{t("agents.loading")}</span>
             </div>
           </div>
         ) : error ? (
           <div className="card flex items-center gap-3 text-rose-600 p-6">
             <AlertCircle className="w-5 h-5 shrink-0" />
-            <p>{t("agents.load_error")}</p>
+            <p role="alert">{t("agents.load_error")}</p>
           </div>
         ) : tokens.length === 0 ? (
-          <div className="card flex flex-col items-center justify-center h-40 gap-2 text-slate-400">
-            <Bot className="w-10 h-10 opacity-40" />
-            <p className="text-sm">{t("agents.no_agents")}</p>
-            <p className="text-xs">{t("agents.no_agents_hint")}</p>
+          <div className="card flex flex-col items-center justify-center h-40 gap-2">
+            <Bot className="w-10 h-10 text-slate-400 opacity-40" aria-hidden="true" />
+            <p className="text-sm text-slate-500 dark:text-slate-400">{t("agents.no_agents")}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">{t("agents.no_agents_hint")}</p>
           </div>
         ) : (
           <div className="grid gap-4 xl:grid-cols-2">
