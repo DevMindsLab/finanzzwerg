@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.body_limit import BodySizeLimitMiddleware
 from app.api.errors import RequestIdMiddleware
-from app.api.v1 import auth, budgets, categories, dashboard, imports, presets, rules, transactions
+from app.api.v1 import analytics, auth, budgets, categories, dashboard, imports, presets, rules, transactions
 from app.config import settings
 
 logging.basicConfig(
@@ -59,6 +59,7 @@ app.include_router(imports.router,       prefix=f"{PREFIX}/imports",       tags=
 app.include_router(presets.router,       prefix=f"{PREFIX}/presets",       tags=["presets"])
 app.include_router(budgets.router,       prefix=f"{PREFIX}/budgets",       tags=["budgets"])
 app.include_router(dashboard.router,     prefix=f"{PREFIX}/dashboard",     tags=["dashboard"])
+app.include_router(analytics.router,     prefix=f"{PREFIX}/analytics",     tags=["analytics"])
 
 
 @app.get("/health", tags=["meta"])
