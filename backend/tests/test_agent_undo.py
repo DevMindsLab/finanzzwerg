@@ -1438,3 +1438,146 @@ def test_an_undo_and_a_rule_update_with_its_apply_never_deadlock(client, make_us
     assert db.get(Rule, rule["id"]).category_id == other["id"]
     assert [m.resource_id for m in undo_rows(db, a.user.id)] == [str(rows[0].id)]
     assert [r.action for r in agent_rows(db, b.token.id)] == ["rule.update", "transaction.categorize"]
+
+
+# ── The gaps the undo review named ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize("how_it_ends", ["committed", "rolled back"])
+def test_an_undo_waits_for_another_token_s_patch_that_holds_the_transaction_s_row_lock(client, make_user, db, monkeypatch, how_it_ends):
+    """A PATCH of another token holds the row lock of a transaction — its UPDATE ran, its transaction is open — while
+    the undo of a unit on that transaction runs. The undo does not wait for that token's row (it is another token):
+    it waits for the transaction's row at its lock_rows, then judges the row as it was committed after the wait.
+    The PATCH committed and changed the row: 409 naming the entry, the PATCH's state stands. The PATCH rolled back
+    (its audit write failed after the UPDATE): 200, the row is restored. Neither way a 500, and the undo never
+    answers while the PATCH holds the row."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    other = fresh_agent(db, email)
+    txn, food, entry = categorized_pair(client, jwt, db, writer)
+    if how_it_ends == "rolled back":
+
+        def failing_audit_rows(*args, **kwargs):
+            raise RuntimeError("injected: the audit write fails after the UPDATE")
+
+        monkeypatch.setattr("app.api.v1.transactions.audit_rows", failing_audit_rows)
+
+    with held_after(user_update, lambda: client.patch(f"{TXNS}/{txn['id']}", headers=other.headers, json={"description": "Tea"})) as (w, join):
+        u_thread, u = request_in_thread(lambda: undo(client, jwt, entry.id))
+        join(u_thread)
+        wait_for_lock_waiters(1)
+        assert "response" not in u, "the undo answered while the PATCH held the transaction's row"
+
+    assert u["response"].status_code in (200, 409), u["response"].text
+    row = txn_row(db, txn["id"])
+    if how_it_ends == "committed":
+        assert w["response"].status_code == 200, w["response"].text
+        assert u["response"].status_code == 409, u["response"].text
+        assert u["response"].json() == {
+            "detail": f"Entry {entry.id} cannot be undone: the row changed since.",
+            "code": "undo_conflict",
+            "request_id": u["response"].headers["X-Request-ID"],
+        }
+        assert (row.description, row.category_id, row.status.value) == ("Tea", food["id"], "categorized")
+        assert undo_rows(db, writer.user.id) == [] and agent_rows(db, writer.token.id)[0].undone_at is None
+    else:
+        assert w["response"].status_code == 500, w["response"].text  # the injected failure, after the row was written
+        assert u["response"].json() == {"undone": 1, "skipped": 0}, u["response"].text
+        assert (row.description, row.category_id, row.status.value) == ("Coffee", None, "uncategorized")
+        assert agent_rows(db, other.token.id) == []  # the PATCH's audit row went back with its rollback
+        marked, = undo_rows(db, writer.user.id)
+        assert agent_rows(db, writer.token.id)[0].undone_by_entry_id == marked.id
+
+
+def test_an_integrity_error_inside_a_multi_row_unit_names_the_entry_and_restores_nothing(client, make_user, db):
+    """A unit of several rows — a category delete with the link of a transaction, its rule and its budget — passes
+    every check, and a write fails inside the database: the old id of the rule was reused between the checks and the
+    writes (a rule with that id exists now, pointing at another category). The category was inserted again already
+    (the parents come first); the rule's INSERT breaks on the primary key. The answer is the conflict of the entry
+    whose write failed — the rule's, not the unit's oldest — and the rollback takes the category with it: nothing of
+    the unit is restored, no audit.undo row, no marker, and the reused row stays as it is."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    kiosk, drinks = create_category(client, jwt, "Kiosk"), create_category(client, jwt, "Drinks")
+    beer = manual(client, jwt, description="beer", category_id=drinks["id"])
+    rule = client.post(f"{RULES}/", headers=auth(jwt), json={"name": "beer", "pattern": "bee", "category_id": drinks["id"]}).json()
+    budget = client.post(f"{BUDGETS}/", headers=auth(jwt), json={"category_id": drinks["id"], "amount": "100.00"}).json()
+    assert client.delete(f"{CATEGORIES}/{drinks['id']}", headers=writer.headers).status_code == 204
+    unit = agent_rows(db, writer.token.id)
+    assert [r.action for r in unit] == ["category.delete", "transaction.update", "rule.delete", "budget.delete"]
+    link_entry, rule_entry = unit[1], unit[2]
+
+    def rule_id_precheck(statement: str) -> bool:
+        # The precheck of the rule's restore: no row with that id (undo_service._exists).
+        return "FROM rules" in statement and "rules.id = " in statement
+
+    with held_after(rule_id_precheck, lambda: undo(client, jwt, link_entry.id)) as (u, _):
+        db.execute(
+            insert(Rule).values(
+                id=rule["id"], user_id=writer.user.id, name="Reused", pattern="ree", match_type="substring", category_id=kiosk["id"]
+            )
+        )
+        db.commit()  # nothing the undo holds blocks this: the rule's row is not one of the unit's locked rows
+
+    assert u["response"].status_code == 409, u["response"].text
+    assert u["response"].json() == {
+        "detail": f"Entry {rule_entry.id} cannot be undone: the row changed since.",
+        "code": "undo_conflict",
+        "request_id": u["response"].headers["X-Request-ID"],
+    }
+    db.expire_all()
+    assert db.get(Category, drinks["id"]) is None  # inserted by the undo, taken back by the rollback
+    reused = db.get(Rule, rule["id"])
+    assert (reused.name, reused.category_id) == ("Reused", kiosk["id"])
+    assert db.get(Budget, budget["id"]) is None
+    assert (txn_row(db, beer["id"]).category_id, txn_row(db, beer["id"]).status.value) == (None, "uncategorized")
+    assert undo_rows(db, writer.user.id) == []
+    assert [r.undone_at for r in agent_rows(db, writer.token.id)] == [None] * 4
+    assert client.get(f"{CATEGORIES}/{drinks['id']}", headers=auth(jwt)).status_code == 404
+
+
+def test_undo_of_a_delete_whose_hash_another_user_has_now_restores_the_row(client, make_user, db):
+    """The hash is unique per user: a transaction of ANOTHER user with the same hash (the same line, imported by them)
+    is no duplicate of this user's, so the restore of the deleted imported row succeeds — back with its id, its hash
+    and its import job — and the other user's row stays. The same hash of the SAME user is the 409 naming the entry
+    (the two tests above pin it with a re-import and a manual row); it is asserted here on the restored row, once
+    the agent deleted it again and the user re-imported the line."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    job = upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]])
+    imported = client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"][0]
+    assert client.delete(f"{TXNS}/{imported['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "transaction.delete")
+    _, other = make_user()
+    upload_csv(client, other, [["2026-01-07", "-1.00", "Supermarkt"]])
+    other_row = client.get(f"{TXNS}/", headers=auth(other), params={"page_size": 200}).json()["items"][0]
+    assert txn_row(db, other_row["id"]).hash == entry.before["hash"] and other_row["id"] != imported["id"]
+
+    restored = undo(client, jwt, entry.id)
+
+    assert restored.status_code == 200, restored.text
+    assert restored.json() == {"undone": 1, "skipped": 0}
+    row = txn_row(db, imported["id"])
+    assert (row.id, row.user_id, row.hash, row.import_job_id) == (imported["id"], writer.user.id, entry.before["hash"], job["id"])
+    assert agent_writes.capture_transaction(row) == entry.before
+    other_txn = txn_row(db, other_row["id"])
+    assert other_txn is not None and other_txn.user_id != writer.user.id and other_txn.hash == entry.before["hash"]
+    assert len(client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"]) == 1
+    marked, = undo_rows(db, writer.user.id)
+
+    # The same user now: the agent deletes the restored row again, the user re-imports the line, the undo answers 409.
+    assert client.delete(f"{TXNS}/{imported['id']}", headers=writer.headers).status_code == 204
+    second = [r for r in agent_rows(db, writer.token.id) if r.action == "transaction.delete" and r.undone_at is None]
+    assert len(second) == 1 and second[0].id > entry.id
+    assert upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]])["duplicate_rows"] == 0
+
+    refused = undo(client, jwt, second[0].id)
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json() == {
+        "detail": f"Entry {second[0].id} cannot be undone: a transaction with that hash exists.",
+        "code": "undo_conflict",
+        "request_id": refused.headers["X-Request-ID"],
+    }
+    assert txn_row(db, imported["id"]) is None
+    assert [m.id for m in undo_rows(db, writer.user.id)] == [marked.id]
