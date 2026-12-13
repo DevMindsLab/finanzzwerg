@@ -1,4 +1,5 @@
 """Limits for the self-directed writes of an agent token: stored overrides, validated and merged with the defaults."""
+import json
 from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -113,11 +114,61 @@ def test_validate_refuses_amounts_that_are_not_plain_finite_decimals(value):
     assert str(excinfo.value) == AMOUNT_REFUSAL
 
 
-def test_validate_refuses_a_percentage_that_no_float_can_hold():
+OVER_THE_CAP = "Limit budget_max_change_pct must be at most 1000000."
+HUGE = "1" + "0" * 4300  # 4301 digits: json.dumps refuses an int with more than 4300, which made the routes answer 500
+
+
+def test_validate_refuses_a_percentage_by_the_cap_before_any_int_or_float_is_made_of_it():
+    """400 ones and a fraction: no float can hold it, but the cap refuses it first, on the Decimal."""
     with pytest.raises(ValueError) as excinfo:
         validate_limits({"budget_max_change_pct": "1" * 400 + ".5"})
 
-    assert str(excinfo.value) == "Limit budget_max_change_pct must be an amount."
+    assert str(excinfo.value) == OVER_THE_CAP
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(HUGE, id="string-4301-digits"),
+        pytest.param(HUGE + ".0", id="string-4301-digits-trailing-point-zero"),
+        pytest.param("9" * 5000, id="string-5000-nines"),
+        pytest.param(10**4299, id="integer-4300-digits"),
+        pytest.param(1000001, id="integer-above-the-cap"),
+        pytest.param(1000000.5, id="float-above-the-cap"),
+        pytest.param("1000000.005", id="string-above-the-cap"),
+    ],
+)
+def test_validate_refuses_a_percentage_above_the_cap(value):
+    with pytest.raises(ValueError) as excinfo:
+        validate_limits({"budget_max_change_pct": value})
+
+    assert str(excinfo.value) == OVER_THE_CAP
+
+
+@pytest.mark.parametrize(
+    "value, stored",
+    [(1000000, 1000000), (1000000.0, 1000000), ("1000000.00", 1000000), ("999999.99", 999999.99)],
+    ids=["integer", "float", "string", "fraction-below-the-cap"],
+)
+def test_validate_accepts_a_percentage_up_to_the_cap(value, stored):
+    result = validate_limits({"budget_max_change_pct": value})
+
+    assert json.dumps(result) == json.dumps({"budget_max_change_pct": stored})  # the JSON as stored: 1 and 1.0 differ
+
+
+@pytest.mark.parametrize(
+    "value",
+    [20.5, "12.345", "0.00001", "0.5", 1000000, "1000000.00", "999999.99", "0.99999999999999999", "999999.999999999999999999"],
+    ids=["number", "string", "small-string", "half", "cap-number", "cap-string", "below-the-cap", "rounds-to-one", "rounds-to-the-cap"],
+)
+def test_the_storable_form_of_a_percentage_is_what_a_second_pass_stores_again(value):
+    """Create validates twice (the router, then the service) and update once: the storable form must be a fixed point,
+    or the same input is stored as 1.0 by one route and as 1 by the other."""
+    once = validate_limits({"budget_max_change_pct": value})
+
+    twice = validate_limits(once)
+
+    assert json.dumps(twice, sort_keys=True) == json.dumps(once, sort_keys=True)
 
 
 def test_validate_accepts_the_edge_of_the_representable_range():

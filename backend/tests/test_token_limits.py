@@ -1,4 +1,6 @@
 """Limits on an agent token: stored overrides validated by limits_service, merged with the defaults in every listing."""
+import json
+
 import pytest
 from sqlalchemy import update
 
@@ -10,6 +12,10 @@ from helpers import auth
 
 API = "/api/v1"
 PASSWORD = "test-password-123"  # what conftest's make_user registers with
+PCT = "budget_max_change_pct"
+OVER_THE_CAP = f"Limit {PCT} must be at most 1000000."
+NOT_AN_AMOUNT = f"Limit {PCT} must be an amount."
+HUGE = "1" + "0" * 4300  # 4301 digits: json.dumps refuses an int with more than 4300
 
 
 @pytest.fixture
@@ -26,6 +32,32 @@ def db():
 def create(client, jwt, **overrides):
     payload = {"name": "cli", "scopes": ["read"], "expires_in_days": None, "password": PASSWORD, **overrides}
     return client.post(f"{API}/tokens/", headers=auth(jwt), json=payload)
+
+
+def created(client, jwt, **overrides) -> dict:
+    response = create(client, jwt, **overrides)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def patch(client, jwt, token_id, body):  # not `update`: that name is SQLAlchemy's statement here
+    return client.patch(f"{API}/tokens/{token_id}", headers=auth(jwt), json=body)
+
+
+def listed(client, jwt) -> list[dict]:
+    response = client.get(f"{API}/tokens/", headers=auth(jwt))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def assert_refused_on_both_paths(client, jwt, db, responses, message):
+    """Every answer is the service's 422 with `message`: no token was created and the existing one keeps its limits."""
+    for response in responses:
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == message  # a plain string, like the other refusals
+    assert [entry["name"] for entry in listed(client, jwt)] == ["cli"]
+    assert listed(client, jwt)[0]["limits"] == {"max_bulk": 3}
+    assert db.query(ApiToken).one().limits == {"max_bulk": 3}
 
 
 def test_create_with_limits_stores_and_echoes_them(client, make_user, db):
@@ -100,6 +132,80 @@ def test_limits_that_are_not_an_object_are_a_request_validation_error(client, ma
     assert db.query(ApiToken).count() == 0
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(HUGE, id="string-4301-digits"),
+        pytest.param(HUGE + "0", id="string-4302-digits"),
+        pytest.param(HUGE + "0" * 699, id="string-5000-digits"),
+        pytest.param(HUGE + ".0", id="string-4301-digits-trailing-point-zero"),
+        pytest.param(10**4299, id="number-4300-digits"),
+        pytest.param(1000001, id="number-just-above-the-cap"),
+        pytest.param(1000000.5, id="fraction-just-above-the-cap"),
+    ],
+)
+def test_a_percentage_above_the_cap_is_422_on_create_and_on_update(client, make_user, db, value):
+    """A whole percentage became an int of any size. From 4301 digits on, the int was unwritable (Python's int-to-string
+    limit in the second validation on create, json.dumps at the flush on update): a 500 on both paths."""
+    _, jwt = make_user()
+    token = created(client, jwt, limits={"max_bulk": 3})
+
+    second = create(client, jwt, name="second", limits={PCT: value})
+    patched = patch(client, jwt, token["id"], {"limits": {PCT: value}})
+
+    assert_refused_on_both_paths(client, jwt, db, (second, patched), OVER_THE_CAP)
+
+
+@pytest.mark.parametrize("value", [1000000, "1000000.00"], ids=["number", "string"])
+def test_the_cap_itself_is_accepted_and_stored_as_an_integer(client, make_user, db, value):
+    _, jwt = make_user()
+    stored = {PCT: 1000000}
+
+    response = create(client, jwt, limits={PCT: value})
+
+    assert response.status_code == 201, response.text
+    patched = patch(client, jwt, response.json()["id"], {"limits": {PCT: value}})
+
+    assert patched.status_code == 200, patched.text
+    for limits in (response.json()["limits"], patched.json()["limits"], db.query(ApiToken).one().limits):
+        assert limits == stored
+        assert type(limits[PCT]) is int  # == alone does not tell 1000000 from 1000000.0
+
+
+@pytest.mark.parametrize("literal", ["Infinity", "-Infinity", "NaN"])
+def test_a_percentage_given_as_a_non_finite_json_literal_is_422(client, make_user, db, literal):
+    """JSON has no way to write these, but Python's parser takes them. Sent raw: the test client refuses to encode them."""
+    _, jwt = make_user()
+    token = created(client, jwt, limits={"max_bulk": 3})
+    limits = f'{{"{PCT}": {literal}}}'
+    headers = {**auth(jwt), "Content-Type": "application/json"}
+    body = f'{{"name": "second", "scopes": ["read"], "expires_in_days": null, "password": "{PASSWORD}", "limits": {limits}}}'
+
+    second = client.post(f"{API}/tokens/", headers=headers, content=body.encode())
+    patched = client.patch(f"{API}/tokens/{token['id']}", headers=headers, content=f'{{"limits": {limits}}}'.encode())
+
+    assert_refused_on_both_paths(client, jwt, db, (second, patched), NOT_AN_AMOUNT)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [20.5, "12.345", "0.00001", 1000000, "1000000.00", "999999.99", "0.99999999999999999", "999999.999999999999999999"],
+    ids=["number", "string", "small-string", "cap-number", "cap-string", "below-the-cap", "rounds-to-one", "rounds-to-the-cap"],
+)
+def test_create_and_update_store_the_identical_form_of_a_percentage(client, make_user, db, value):
+    """Create validates twice (the router, then the service) and update once: a second pass must not change the stored form."""
+    _, jwt = make_user()
+    made = create(client, jwt, limits={PCT: value})
+    token = created(client, jwt, name="other")
+
+    patched = patch(client, jwt, token["id"], {"limits": {PCT: value}})
+
+    assert (made.status_code, patched.status_code) == (201, 200), (made.text, patched.text)
+    forms = [json.dumps(row.limits) for row in db.query(ApiToken).order_by(ApiToken.id).all()]
+    assert forms[0] == forms[1]  # the JSON as stored: 1 and 1.0 differ here
+    assert json.dumps(made.json()["limits"]) == json.dumps(patched.json()["limits"])
+
+
 def test_the_document_describes_the_limits_by_key():
     """The body's `limits` is a plain object to pydantic; the document still names the keys and forbids others."""
     spec = app.openapi()
@@ -111,6 +217,13 @@ def test_the_document_describes_the_limits_by_key():
     assert set(limits["properties"]) == set(AGENT_LIMITS)
     assert limits["properties"]["max_bulk"]["anyOf"][0]["minimum"] == 1
     assert limits["properties"]["daily_writes"]["anyOf"][0]["minimum"] == 0
+    # The amounts take a number or a plain decimal string; the document says so, and names the cap of the percentage.
+    pct = limits["properties"][PCT]
+    assert pct["anyOf"][0]["maximum"] == 1000000
+    for what in ("number", "decimal string", "1000000", "integer when whole", "float"):
+        assert what in pct["description"]
+    for what in ("number", "decimal string", "two places"):
+        assert what in limits["properties"]["budget_max_change_abs"]["description"]
 
 
 @pytest.mark.parametrize(

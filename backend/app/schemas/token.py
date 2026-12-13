@@ -15,11 +15,14 @@ from pydantic import (
 )
 
 from app.schemas.guards import reject_nulls
-from app.services.limits_service import effective_limits
+from app.services.limits_service import PCT_CAP, effective_limits
 
 # Stripped before the length is measured: a name of blanks is refused, and one
 # of 100 characters is still accepted with spaces around it.
 TokenName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+# What limits_service takes for an amount, as the document states it per field.
+AMOUNT_FORM = "A number or a plain decimal string (digits with an optional fraction; no exponent notation, sign, spaces or underscores)"
 
 
 class TokenLimits(BaseModel):
@@ -34,8 +37,15 @@ class TokenLimits(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_bulk: StrictInt | None = Field(default=None, ge=1)
-    budget_max_change_pct: float | None = Field(default=None, ge=0)
-    budget_max_change_abs: str | float | None = Field(default=None, description="A decimal string or a number, 0 or more.")
+    budget_max_change_pct: float | None = Field(
+        default=None,
+        ge=0,
+        le=PCT_CAP,
+        description=f"{AMOUNT_FORM}, 0 to {PCT_CAP}. Stored as an integer when whole, else as a float.",
+    )
+    budget_max_change_abs: str | float | None = Field(
+        default=None, description=f"{AMOUNT_FORM}, 0 or more. Stored as a decimal string with two places."
+    )
     daily_writes: StrictInt | None = Field(default=None, ge=0)
     allow_delete: StrictBool | None = None
 
