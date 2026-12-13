@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from app.models.rule import MatchType
 from app.schemas.category import CategoryResponse
@@ -15,24 +15,14 @@ ApplyMode = Literal["inbox", "all"]
 
 
 def validate_regex_pattern(pattern: str, match_type: MatchType) -> None:
-    """Raise ValueError when a regex rule's pattern does not compile or is too costly to compile."""
+    """Raise ValueError when a regex rule's pattern does not compile or is too costly to compile.
+
+    Only called from the sync rule service (threadpool), never from a body
+    validator: the compile guard spawns a child process.
+    """
     if MatchType(match_type) is not MatchType.REGEX:
         return
     ensure_compilable(pattern)
-
-
-def validate_auto_rule_pattern(pattern: str) -> None:
-    """Raise ValueError when a pattern for an auto-created rule is not regex-ready.
-
-    Auto rules match as substrings, but the rule editor can switch the match type
-    to regex later, so the pattern must compile at creation time.
-    """
-    ensure_compilable(pattern)
-
-
-def pattern_error_detail(exc: Exception) -> list[dict]:
-    """422 detail for an unusable pattern, shaped like FastAPI's body validation errors."""
-    return [{"type": "value_error", "loc": ["body"], "msg": f"Value error, {exc}"}]
 
 
 class RuleBase(BaseModel):
@@ -59,15 +49,10 @@ class RuleUpdate(BaseModel):
     is_active: bool | None = None
     priority: int | None = Field(default=None, ge=0)
 
+    # Nulls are rejected here; the regex check runs in the rule service against
+    # the combination that is about to be stored (also when only one of pattern
+    # and match_type is sent), off the event loop.
     _required_fields = reject_nulls("name", "pattern", "match_type", "category_id", "is_active", "priority")
-
-    @model_validator(mode="after")
-    def _regex_pattern_must_compile(self) -> "RuleUpdate":
-        # Updates carrying only one of the two fields are checked by the rule
-        # service against the values stored on the rule.
-        if self.pattern is not None and self.match_type is not None:
-            validate_regex_pattern(self.pattern, self.match_type)
-        return self
 
 
 class RuleResponse(RuleBase):

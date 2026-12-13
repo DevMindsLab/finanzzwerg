@@ -47,7 +47,7 @@ def test_invalid_regex_is_rejected_with_422(client, make_user):
     )
 
     assert response.status_code == 422
-    assert "regular expression" in response.json()["detail"][0]["msg"]
+    assert "regular expression" in response.json()["detail"]
     assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
 
 
@@ -61,7 +61,7 @@ def test_invalid_regex_on_update_is_rejected_and_rule_unchanged(client, make_use
     )
 
     assert response.status_code == 422
-    assert "regular expression" in response.json()["detail"][0]["msg"]
+    assert "regular expression" in response.json()["detail"]
     stored = client.get(f"{API}/rules/{rule_id}", headers=auth(token)).json()
     assert (stored["pattern"], stored["match_type"]) == (r"^coffee \d+$", "regex")
 
@@ -137,7 +137,7 @@ def test_pathological_compile_pattern_is_rejected_quickly(client, make_user):
     elapsed = time.monotonic() - started
 
     assert response.status_code == 422, response.text
-    assert "Pattern is too complex to compile." in response.json()["detail"][0]["msg"]
+    assert response.json()["detail"] == "Pattern is too complex to compile."
     assert elapsed < 6.0
     assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
 
@@ -156,7 +156,7 @@ def test_memory_heavy_pattern_is_rejected(client, make_user, pattern):
     )
 
     assert response.status_code == 422, response.text
-    assert "Pattern is too complex to compile." in response.json()["detail"][0]["msg"]
+    assert response.json()["detail"] == "Pattern is too complex to compile."
     assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
 
 

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import DB, CurrentUser, require_owned_category
 from app.models.transaction import TransactionStatus
 from app.models.user import User
-from app.schemas.rule import RuleCreate, pattern_error_detail, validate_auto_rule_pattern
+from app.schemas.rule import RuleCreate
 from app.schemas.transaction import (
     BulkCategorize,
     TransactionCategorize,
@@ -122,12 +122,9 @@ def _auto_rule(data: TransactionCategorize) -> RuleCreate | None:
                 for err in exc.errors()
             ],
         ) from exc
-    try:
-        validate_auto_rule_pattern(rule_create.pattern)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=pattern_error_detail(exc)
-        ) from exc
+    # Auto rules match as substrings, so the pattern is plain text: no regex
+    # check here. Should the rule later be switched to match_type "regex", the
+    # rule service validates the pattern at that point.
     return rule_create
 
 

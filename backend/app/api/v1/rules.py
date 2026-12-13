@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import DB, CurrentUser, require_owned_category
 from app.models.user import User
-from app.schemas.rule import ApplyMode, RuleCreate, RuleResponse, RuleUpdate, pattern_error_detail
+from app.schemas.rule import ApplyMode, RuleCreate, RuleResponse, RuleUpdate
 from app.services.rule_service import rule_service
 
 router = APIRouter()
@@ -41,7 +41,7 @@ def create_rule(
         rule = rule_service.create(db, data, current_user.id)
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=pattern_error_detail(exc)
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
     _apply_rules(db, current_user.id, apply_mode)
     return rule
