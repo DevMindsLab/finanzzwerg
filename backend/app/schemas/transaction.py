@@ -14,6 +14,13 @@ AMOUNT_TOO_LARGE = "Amount must be below 9999999999.99."
 
 
 def _amount_fits_column(value: Decimal | None) -> Decimal | None:
+    """Refuse what the Numeric(12,2) column cannot hold and return the value as it is stored.
+
+    Every write path gets the same two-decimal value the database keeps, so a
+    tiny exponent such as 1E-1000027 (which slips past decimal_places) becomes
+    0.00 here instead of overflowing PostgreSQL, and the zero check of the
+    manual schema sees the stored value.
+    """
     if value is None:
         return value
     try:
@@ -24,7 +31,8 @@ def _amount_fits_column(value: Decimal | None) -> Decimal | None:
         raise ValueError(AMOUNT_TOO_LARGE) from exc
     if too_large:
         raise ValueError(AMOUNT_TOO_LARGE)
-    return value
+    # Safe to quantise: the bound keeps the value far below the context precision.
+    return value.quantize(Decimal("0.01"))
 
 
 class TransactionBase(BaseModel):

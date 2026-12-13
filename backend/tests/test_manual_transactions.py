@@ -140,6 +140,29 @@ def test_manual_amount_just_inside_the_column_is_accepted(client, make_user, amo
     assert r.json()["amount"] == amount
 
 
+def test_manual_amount_below_every_precision_is_refused_as_zero(client, make_user):
+    # 1E-1000027 slips past decimal_places; it is 0.00 at two decimals and the
+    # manual schema refuses zero. It must never reach PostgreSQL as-is (a 500).
+    _, token = make_user()
+
+    r = client.post(URL, headers=auth(token), json=_payload(amount="1E-1000027"))
+
+    assert r.status_code == 422, r.text
+    assert "zero" in r.text
+    assert list_transactions(client, token) == []
+
+
+def test_update_amount_below_every_precision_is_stored_as_zero(client, make_user):
+    # PATCH allows zero (unchanged rule); the point is that it is no 500.
+    _, token = make_user()
+    created = client.post(URL, headers=auth(token), json=_payload()).json()
+
+    r = client.patch(f"{URL}{created['id']}", headers=auth(token), json={"amount": "1E-1000027"})
+
+    assert r.status_code == 200, r.text
+    assert r.json()["amount"] == "0.00"
+
+
 @pytest.mark.parametrize("amount", ["1E+30", "1E+1000000", 10000000000.0])
 def test_update_amount_above_the_column_limit_is_422(client, make_user, amount):
     _, token = make_user()
