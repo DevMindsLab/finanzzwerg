@@ -23,7 +23,13 @@ def _state(token: ApiToken) -> dict:
     }
 
 
-@router.post("/", response_model=TokenCreatedResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/",
+    response_model=TokenCreatedResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create an API token and show its secret once",
+    operation_id="tokens_create",
+)
 def create_token(data: TokenCreate, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
     if not verify_password(data.password, ctx.user.password_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Wrong password.")
@@ -42,12 +48,17 @@ def create_token(data: TokenCreate, request: Request, db: Session = DB, ctx: Aut
     return TokenCreatedResponse(**TokenResponse.model_validate(token).model_dump(), token=secret)
 
 
-@router.get("/", response_model=list[TokenResponse])
+@router.get("/", response_model=list[TokenResponse], summary="List the user's API tokens", operation_id="tokens_list")
 def list_tokens(db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
     return db.query(ApiToken).filter(ApiToken.user_id == ctx.user.id).order_by(ApiToken.id.desc()).all()
 
 
-@router.delete("/{token_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{token_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Revoke an API token",
+    operation_id="tokens_revoke",
+)
 def revoke_token(token_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
     token = db.query(ApiToken).filter(ApiToken.id == token_id, ApiToken.user_id == ctx.user.id).first()
     if token is None:

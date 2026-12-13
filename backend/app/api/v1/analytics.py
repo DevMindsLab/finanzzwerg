@@ -12,7 +12,12 @@ from app.services.analytics_service import analytics_service
 router = APIRouter()
 
 
-@router.get("/spending", response_model=list[SpendingEntry])
+@router.get(
+    "/spending",
+    response_model=list[SpendingEntry],
+    summary="Group the spending by category, month or description",
+    operation_id="analytics_spending",
+)
 def get_spending(
     group_by: Literal["category", "month", "description"] = Query(default="category"),
     date_from: date = Query(default=None),
@@ -31,7 +36,12 @@ def get_spending(
     )
 
 
-@router.get("/recurring", response_model=list[RecurringPayment])
+@router.get(
+    "/recurring",
+    response_model=list[RecurringPayment],
+    summary="Find recurring payments",
+    operation_id="analytics_recurring",
+)
 def get_recurring(
     months: int = Query(default=6, ge=1, le=120),
     min_occurrences: int = Query(default=3, ge=2, le=60),

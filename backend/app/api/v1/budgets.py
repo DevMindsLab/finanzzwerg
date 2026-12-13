@@ -11,7 +11,12 @@ from app.services.budget_service import budget_service
 router = APIRouter()
 
 
-@router.get("/", response_model=list[BudgetResponse])
+@router.get(
+    "/",
+    response_model=list[BudgetResponse],
+    summary="List the budgets of one month",
+    operation_id="budgets_list",
+)
 def list_budgets(
     year: int = Query(default=None),
     month: int = Query(default=None, ge=1, le=12),
@@ -24,7 +29,13 @@ def list_budgets(
     return budget_service.get_all(db, y, m, current_user.id)
 
 
-@router.post("/", response_model=BudgetResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/",
+    response_model=BudgetResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a budget",
+    operation_id="budgets_create",
+)
 def create_budget(data: BudgetCreate, db: Session = DB, current_user: User = CurrentUser):
     require_owned_category(db, data.category_id, current_user.id)
     if budget_service.get_by_category(db, data.category_id, current_user.id):
@@ -39,7 +50,7 @@ def create_budget(data: BudgetCreate, db: Session = DB, current_user: User = Cur
     return budget_service._to_response(full, spent)
 
 
-@router.put("/{budget_id}", response_model=BudgetResponse)
+@router.put("/{budget_id}", response_model=BudgetResponse, summary="Update a budget", operation_id="budgets_update")
 def update_budget(budget_id: int, data: BudgetUpdate, db: Session = DB, current_user: User = CurrentUser):
     budget = budget_service.get_by_id(db, budget_id, current_user.id)
     if not budget:
@@ -50,7 +61,12 @@ def update_budget(budget_id: int, data: BudgetUpdate, db: Session = DB, current_
     return budget_service._to_response(updated, spent)
 
 
-@router.delete("/{budget_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{budget_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a budget",
+    operation_id="budgets_delete",
+)
 def delete_budget(budget_id: int, db: Session = DB, current_user: User = CurrentUser):
     budget = budget_service.get_by_id(db, budget_id, current_user.id)
     if not budget:

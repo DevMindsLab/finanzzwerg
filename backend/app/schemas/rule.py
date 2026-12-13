@@ -62,3 +62,9 @@ class RuleResponse(RuleBase):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class RuleApplyResult(BaseModel):
+    """What POST /rules/apply answers: how many transactions the rules categorized."""
+
+    categorized: int

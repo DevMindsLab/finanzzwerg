@@ -8,7 +8,12 @@ from app.services.audit_service import audit_service
 router = APIRouter()
 
 
-@router.get("/", response_model=list[AuditEntryResponse])
+@router.get(
+    "/",
+    response_model=list[AuditEntryResponse],
+    summary="List the audit log, newest first",
+    operation_id="audit_list",
+)
 def list_audit_entries(
     limit: int = Query(default=100, ge=1, le=500),
     before_id: int | None = Query(default=None, description="Only entries older than this entry id."),

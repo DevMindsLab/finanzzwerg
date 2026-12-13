@@ -113,6 +113,18 @@ class TransactionListResponseWithRaw(BaseModel):
     pages: int
 
 
+class InboxCountResult(BaseModel):
+    """GET /transactions/inbox/count: how many transactions wait in the inbox."""
+
+    count: int
+
+
+class BulkCategorizeResult(BaseModel):
+    """POST /transactions/bulk-categorize: how many transactions were updated."""
+
+    updated: int
+
+
 class TransactionManualCreate(TransactionBase):
     """Body of POST /transactions/ — the manual entry dialog's payload."""
 

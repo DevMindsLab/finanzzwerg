@@ -14,17 +14,27 @@ _READ_CHUNK_SIZE = 1024 * 1024
 ENVELOPE_ALLOWANCE = 64 * 1024
 
 
-@router.get("/", response_model=list[ImportJobResponse])
+@router.get(
+    "/",
+    response_model=list[ImportJobResponse],
+    summary="List the import jobs, newest first",
+    operation_id="imports_list",
+)
 def list_import_jobs(db: Session = DB, current_user: User = CurrentUser):
     return import_service.get_all(db, current_user.id)
 
 
-@router.delete("/", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete the import history",
+    operation_id="imports_clear_history",
+)
 def clear_import_history(db: Session = DB, current_user: User = CurrentUser):
     import_service.delete_all(db, current_user.id)
 
 
-@router.get("/{job_id}", response_model=ImportJobResponse)
+@router.get("/{job_id}", response_model=ImportJobResponse, summary="Get one import job", operation_id="imports_get")
 def get_import_job(job_id: int, db: Session = DB, current_user: User = CurrentUser):
     job = import_service.get_by_id(db, job_id, current_user.id)
     if not job:
@@ -32,7 +42,13 @@ def get_import_job(job_id: int, db: Session = DB, current_user: User = CurrentUs
     return job
 
 
-@router.post("/upload", response_model=ImportJobResponse, status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/upload",
+    response_model=ImportJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Upload a CSV file and start an import job",
+    operation_id="imports_upload",
+)
 async def upload_csv(
     request: Request,
     file: UploadFile,

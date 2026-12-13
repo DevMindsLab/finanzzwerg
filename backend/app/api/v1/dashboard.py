@@ -11,7 +11,12 @@ from app.services.transaction_service import transaction_service
 router = APIRouter()
 
 
-@router.get("/", response_model=DashboardResponse)
+@router.get(
+    "/",
+    response_model=DashboardResponse,
+    summary="Show the figures of one month",
+    operation_id="dashboard_get",
+)
 def get_dashboard(
     year: int = Query(default=None),
     month: int = Query(default=None, ge=1, le=12),

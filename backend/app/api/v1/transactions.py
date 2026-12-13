@@ -16,6 +16,8 @@ from app.models.user import User
 from app.schemas.rule import RuleCreate
 from app.schemas.transaction import (
     BulkCategorize,
+    BulkCategorizeResult,
+    InboxCountResult,
     TransactionCategorize,
     TransactionListResponse,
     TransactionListResponseWithRaw,
@@ -65,7 +67,13 @@ def _csv_stream(txns) -> Iterator[str]:
 # The declared shape is the list with raw_data; the service only sets raw_data
 # on the items when include_raw is asked for, and exclude_unset keeps every
 # unset field out of the flag-less response.
-@router.get("/", response_model=TransactionListResponseWithRaw, response_model_exclude_unset=True)
+@router.get(
+    "/",
+    response_model=TransactionListResponseWithRaw,
+    response_model_exclude_unset=True,
+    summary="List the user's transactions, filtered and paged",
+    operation_id="transactions_list",
+)
 def list_transactions(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
@@ -103,14 +111,25 @@ def list_transactions(
     )
 
 
-@router.post("/", response_model=TransactionResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/",
+    response_model=TransactionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a transaction by hand",
+    operation_id="transactions_create",
+)
 def create_transaction(data: TransactionManualCreate, db: Session = DB, current_user: User = CurrentUser):
     if data.category_id is not None:
         require_owned_category(db, data.category_id, current_user.id)
     return transaction_service.create_manual(db, data, current_user.id)
 
 
-@router.get("/inbox", response_model=TransactionListResponse)
+@router.get(
+    "/inbox",
+    response_model=TransactionListResponse,
+    summary="List the uncategorized transactions",
+    operation_id="transactions_inbox",
+)
 def get_inbox(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
@@ -138,7 +157,12 @@ def get_inbox(
     )
 
 
-@router.get("/inbox/count", response_model=dict)
+@router.get(
+    "/inbox/count",
+    response_model=InboxCountResult,
+    summary="Count the uncategorized transactions",
+    operation_id="transactions_inbox_count",
+)
 def get_inbox_count(db: Session = DB, current_user: User = CurrentUser):
     return {"count": transaction_service.get_inbox_count(db, current_user.id)}
 
@@ -158,6 +182,8 @@ def get_inbox_count(db: Session = DB, current_user: User = CurrentUser):
             "content": {"application/json": {"example": {"detail": _export_too_large_detail(EXPORT_ROW_LIMIT)}}},
         },
     },
+    summary="Export the matching transactions as CSV or JSON",
+    operation_id="transactions_export",
 )
 def export_transactions(
     format: str = Query(default="csv", pattern="^(json|csv)$"),
@@ -209,7 +235,12 @@ def export_transactions(
     )
 
 
-@router.get("/{txn_id}", response_model=TransactionResponse)
+@router.get(
+    "/{txn_id}",
+    response_model=TransactionResponse,
+    summary="Get one transaction",
+    operation_id="transactions_get",
+)
 def get_transaction(txn_id: int, db: Session = DB, current_user: User = CurrentUser):
     txn = transaction_service.get_by_id(db, txn_id, current_user.id)
     if not txn:
@@ -217,7 +248,12 @@ def get_transaction(txn_id: int, db: Session = DB, current_user: User = CurrentU
     return txn
 
 
-@router.patch("/{txn_id}", response_model=TransactionResponse)
+@router.patch(
+    "/{txn_id}",
+    response_model=TransactionResponse,
+    summary="Update a transaction",
+    operation_id="transactions_update",
+)
 def update_transaction(txn_id: int, data: TransactionUpdate, db: Session = DB, current_user: User = CurrentUser):
     if "category_id" in data.model_fields_set and data.category_id is not None:
         require_owned_category(db, data.category_id, current_user.id)
@@ -251,7 +287,12 @@ def _auto_rule(data: TransactionCategorize) -> RuleCreate | None:
     return rule_create
 
 
-@router.post("/{txn_id}/categorize", response_model=TransactionResponse)
+@router.post(
+    "/{txn_id}/categorize",
+    response_model=TransactionResponse,
+    summary="Categorize a transaction, optionally with a new rule",
+    operation_id="transactions_categorize",
+)
 def categorize_transaction(txn_id: int, data: TransactionCategorize, db: Session = DB, current_user: User = CurrentUser):
     require_owned_category(db, data.category_id, current_user.id)
     # The rule is validated first: an unusable pattern must leave the
@@ -265,14 +306,24 @@ def categorize_transaction(txn_id: int, data: TransactionCategorize, db: Session
     return txn
 
 
-@router.post("/bulk-categorize", response_model=dict)
+@router.post(
+    "/bulk-categorize",
+    response_model=BulkCategorizeResult,
+    summary="Categorize several transactions at once",
+    operation_id="transactions_bulk_categorize",
+)
 def bulk_categorize(data: BulkCategorize, db: Session = DB, current_user: User = CurrentUser):
     require_owned_category(db, data.category_id, current_user.id)
     updated = transaction_service.bulk_categorize(db, data, current_user.id)
     return {"updated": updated}
 
 
-@router.delete("/{txn_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{txn_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a transaction",
+    operation_id="transactions_delete",
+)
 def delete_transaction(txn_id: int, db: Session = DB, current_user: User = CurrentUser):
     if not transaction_service.delete(db, txn_id, current_user.id):
         raise HTTPException(status_code=404, detail="Transaction not found.")

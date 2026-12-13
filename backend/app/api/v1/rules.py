@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import DB, CurrentUser, require_owned_category
 from app.models.user import User
-from app.schemas.rule import ApplyMode, RuleCreate, RuleResponse, RuleUpdate
+from app.schemas.rule import ApplyMode, RuleApplyResult, RuleCreate, RuleResponse, RuleUpdate
 from app.services.rule_service import rule_service
 
 router = APIRouter()
@@ -20,7 +20,7 @@ def _apply_rules(db: Session, user_id: int, apply_mode: ApplyMode) -> int:
     return rule_service.apply_rules_to_transactions(db, user_id)
 
 
-@router.get("/", response_model=list[RuleResponse])
+@router.get("/", response_model=list[RuleResponse], summary="List the user's rules", operation_id="rules_list")
 def list_rules(
     active_only: bool = Query(default=False),
     db: Session = DB,
@@ -29,7 +29,13 @@ def list_rules(
     return rule_service.get_all(db, current_user.id, active_only=active_only)
 
 
-@router.post("/", response_model=RuleResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/",
+    response_model=RuleResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a rule",
+    operation_id="rules_create",
+)
 def create_rule(
     data: RuleCreate,
     apply_mode: ApplyMode = Query(default="inbox", description=APPLY_MODE_DOC),
@@ -47,7 +53,7 @@ def create_rule(
     return rule
 
 
-@router.get("/{rule_id}", response_model=RuleResponse)
+@router.get("/{rule_id}", response_model=RuleResponse, summary="Get one rule", operation_id="rules_get")
 def get_rule(rule_id: int, db: Session = DB, current_user: User = CurrentUser):
     rule = rule_service.get_by_id(db, rule_id, current_user.id)
     if not rule:
@@ -55,7 +61,7 @@ def get_rule(rule_id: int, db: Session = DB, current_user: User = CurrentUser):
     return rule
 
 
-@router.patch("/{rule_id}", response_model=RuleResponse)
+@router.patch("/{rule_id}", response_model=RuleResponse, summary="Update a rule", operation_id="rules_update")
 def update_rule(
     rule_id: int,
     data: RuleUpdate,
@@ -75,13 +81,23 @@ def update_rule(
     return rule
 
 
-@router.delete("/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{rule_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a rule",
+    operation_id="rules_delete",
+)
 def delete_rule(rule_id: int, db: Session = DB, current_user: User = CurrentUser):
     if not rule_service.delete(db, rule_id, current_user.id):
         raise HTTPException(status_code=404, detail="Rule not found.")
 
 
-@router.post("/apply", response_model=dict)
+@router.post(
+    "/apply",
+    response_model=RuleApplyResult,
+    summary="Apply the active rules to existing transactions",
+    operation_id="rules_apply",
+)
 def apply_rules(
     apply_mode: ApplyMode = Query(default="inbox", description=APPLY_MODE_DOC),
     db: Session = DB,

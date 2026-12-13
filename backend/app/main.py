@@ -10,6 +10,7 @@ from app.api.errors import RequestIdMiddleware, validation_error_response
 from app.api.scopes import scope_guard
 from app.api.v1 import analytics, audit, auth, budgets, categories, dashboard, imports, presets, rules, tokens, transactions
 from app.config import settings
+from app.schemas.meta import HealthResponse
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,6 +75,12 @@ app.include_router(audit.router,        prefix=f"{PREFIX}/audit",        tags=["
 app.include_router(tokens.router,       prefix=f"{PREFIX}/tokens",       tags=["tokens"],       dependencies=GUARD)
 
 
-@app.get("/health", tags=["meta"])
-def health() -> dict:
-    return {"status": "ok", "version": "0.3.1"}
+@app.get(
+    "/health",
+    response_model=HealthResponse,
+    tags=["meta"],
+    summary="Report that the API is up",
+    operation_id="health_check",
+)
+def health() -> HealthResponse:
+    return HealthResponse(status="ok", version="0.3.1")
