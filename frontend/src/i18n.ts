@@ -13,7 +13,7 @@ const resources = {
         rules: "Rules",
         categories: "Categories",
         import: "Import",
-        apiTokens: "API tokens",
+        agents: "Agents",
       },
       dashboard: {
         title: "Dashboard",
@@ -176,11 +176,10 @@ const resources = {
         edit_title: "Edit Rule",
         new_title: "New Rule",
       },
-      apiTokens: {
-        title: "API tokens",
-        subtitle_one: "{{count}} token total",
-        subtitle_other: "{{count}} tokens total",
-        intro: "API tokens let external tools access your Finanzzwerg account. The secret is shown once after creation.",
+      agents: {
+        title: "Agents",
+        subtitle: "Access, limits and activity of your agents",
+        intro: "Agents access your account through an API token. The secret is shown once after creation.",
         new_token: "Create token",
         no_tokens: "No API tokens yet",
         no_tokens_hint: "Create a token to give an external tool access to your account.",
@@ -389,7 +388,7 @@ const resources = {
         rules: "Regeln",
         categories: "Kategorien",
         import: "Import",
-        apiTokens: "API-Tokens",
+        agents: "Agenten",
       },
       dashboard: {
         title: "Dashboard",
@@ -552,11 +551,10 @@ const resources = {
         edit_title: "Regel bearbeiten",
         new_title: "Neue Regel",
       },
-      apiTokens: {
-        title: "API-Tokens",
-        subtitle_one: "{{count}} Token gesamt",
-        subtitle_other: "{{count}} Token gesamt",
-        intro: "Mit API-Tokens können externe Tools auf dein Finanzzwerg-Konto zugreifen. Das Geheimnis wird nach dem Erstellen nur einmal angezeigt.",
+      agents: {
+        title: "Agenten",
+        subtitle: "Zugriff, Limits und Aktivität deiner Agenten",
+        intro: "Agenten greifen über ein API-Token auf dein Konto zu. Das Geheimnis wird nach dem Erstellen nur einmal angezeigt.",
         new_token: "Token anlegen",
         no_tokens: "Noch keine API-Tokens",
         no_tokens_hint: "Lege einen Token an, um einem externen Tool Zugriff auf dein Konto zu geben.",

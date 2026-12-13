@@ -23,11 +23,11 @@ interface Preset {
 }
 
 const PRESETS: Preset[] = [
-  { id: "read",    labelKey: "apiTokens.level_read",    scopes: ["read"], enabled: true },
-  { id: "propose", labelKey: "apiTokens.level_propose", scopes: ["read", "propose"], enabled: false },
+  { id: "read",    labelKey: "agents.level_read",    scopes: ["read"], enabled: true },
+  { id: "propose", labelKey: "agents.level_propose", scopes: ["read", "propose"], enabled: false },
   {
     id: "act",
-    labelKey: "apiTokens.level_act",
+    labelKey: "agents.level_act",
     scopes: ["read", "write:transactions", "write:rules", "write:categories", "write:budgets", "write:imports"],
     enabled: false,
   },
@@ -114,17 +114,17 @@ function TokenCreateForm({
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       <Input
-        label={t("apiTokens.label_name")}
+        label={t("agents.label_name")}
         value={form.name}
         onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-        placeholder={t("apiTokens.name_hint")}
+        placeholder={t("agents.name_hint")}
         maxLength={100}
         required
         autoFocus
       />
 
       <fieldset className="space-y-2">
-        <legend className="text-sm font-medium text-slate-700 dark:text-slate-300">{t("apiTokens.label_level")}</legend>
+        <legend className="text-sm font-medium text-slate-700 dark:text-slate-300">{t("agents.label_level")}</legend>
         {PRESETS.map((preset) => {
           const checked = form.preset === preset.id;
           return (
@@ -150,7 +150,7 @@ function TokenCreateForm({
                   {t(preset.labelKey)}
                   {!preset.enabled && (
                     <span className="text-xs font-normal text-amber-600 dark:text-amber-400">
-                      {t("apiTokens.level_locked")}
+                      {t("agents.level_locked")}
                     </span>
                   )}
                 </span>
@@ -167,32 +167,32 @@ function TokenCreateForm({
       </fieldset>
 
       <div className="flex flex-col gap-1">
-        <span className="text-sm font-medium text-slate-700 dark:text-slate-300">{t("apiTokens.label_scopes")}</span>
+        <span className="text-sm font-medium text-slate-700 dark:text-slate-300">{t("agents.label_scopes")}</span>
         <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2">
           <ScopeChips scopes={selected.scopes} />
         </div>
-        <p className="text-xs text-slate-500 dark:text-slate-400">{t("apiTokens.scopes_hint")}</p>
+        <p className="text-xs text-slate-500 dark:text-slate-400">{t("agents.scopes_hint")}</p>
       </div>
 
       <Input
-        label={t("apiTokens.label_lifetime")}
+        label={t("agents.label_lifetime")}
         type="number"
         min={1}
         max={3650}
         step={1}
         value={form.lifetime}
         onChange={(e) => setForm((f) => ({ ...f, lifetime: e.target.value }))}
-        hint={t("apiTokens.lifetime_hint")}
-        error={lifetime.invalid ? t("apiTokens.lifetime_invalid") : undefined}
+        hint={t("agents.lifetime_hint")}
+        error={lifetime.invalid ? t("agents.lifetime_invalid") : undefined}
       />
 
       <Input
-        label={t("apiTokens.label_password")}
+        label={t("agents.label_password")}
         type="password"
         value={form.password}
         onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
         autoComplete="current-password"
-        hint={t("apiTokens.password_hint")}
+        hint={t("agents.password_hint")}
         required
       />
 
@@ -204,7 +204,7 @@ function TokenCreateForm({
 
       <div className="flex justify-end pt-2">
         <Button type="submit" loading={loading} disabled={lifetime.invalid}>
-          {t("apiTokens.create")}
+          {t("agents.create")}
         </Button>
       </div>
     </form>
@@ -219,9 +219,9 @@ function TokenRevealModal({ created, onClose }: { created: ApiTokenCreated; onCl
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(created.token);
-      toast.success(t("apiTokens.copied"));
+      toast.success(t("agents.copied"));
     } catch {
-      toast.error(t("apiTokens.copy_failed"));
+      toast.error(t("agents.copy_failed"));
     }
   };
 
@@ -229,11 +229,11 @@ function TokenRevealModal({ created, onClose }: { created: ApiTokenCreated; onCl
     <Modal
       isOpen
       onClose={onClose}
-      title={t("apiTokens.created_title")}
+      title={t("agents.created_title")}
       footer={
         <>
           <Button variant="secondary" icon={<Copy className="w-4 h-4" />} onClick={copy}>
-            {t("apiTokens.copy")}
+            {t("agents.copy")}
           </Button>
           <Button onClick={onClose}>{t("common.close")}</Button>
         </>
@@ -241,14 +241,14 @@ function TokenRevealModal({ created, onClose }: { created: ApiTokenCreated; onCl
     >
       <div className="space-y-4">
         <p className="text-sm text-slate-600 dark:text-slate-400">
-          {t("apiTokens.created_intro", { name: created.name })}
+          {t("agents.created_intro", { name: created.name })}
         </p>
         <code className="block font-mono text-sm bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-3 text-slate-800 dark:text-slate-200 break-all select-all">
           {created.token}
         </code>
         <div className="flex items-start gap-2 text-sm text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <p>{t("apiTokens.secret_warning")}</p>
+          <p>{t("agents.secret_warning")}</p>
         </div>
       </div>
     </Modal>
@@ -257,7 +257,7 @@ function TokenRevealModal({ created, onClose }: { created: ApiTokenCreated; onCl
 
 // ── Page ──────────────────────────────────────────────────────────────────────
 
-export default function ApiTokensPage() {
+export default function AgentsPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const [showCreate, setShowCreate] = useState(false);
@@ -315,7 +315,7 @@ export default function ApiTokensPage() {
       // would never be seen and would linger until the next open, so it is
       // reported as a toast instead.
       if (createDialogOpenRef.current) setCreateError(message);
-      else toast.error(t("apiTokens.create_failed", { message }));
+      else toast.error(t("agents.create_failed", { message }));
     } finally {
       createInFlightRef.current = false;
       setCreating(false);
@@ -326,7 +326,7 @@ export default function ApiTokensPage() {
     mutationFn: revokeToken,
     // The dialog closes once the revoke went through; after an error the token is
     // still listed, and the dialog stays so the user can retry or cancel.
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["tokens"] }); toast.success(t("apiTokens.revoked")); setRevokeTarget(null); },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["tokens"] }); toast.success(t("agents.revoked")); setRevokeTarget(null); },
     onError: (err: Error) => toast.error(err.message),
   });
 
@@ -334,9 +334,9 @@ export default function ApiTokensPage() {
   const closeReveal = () => setCreated(null);
 
   const statusLabels: Record<TokenStatus, string> = {
-    active:  t("apiTokens.status_active"),
-    revoked: t("apiTokens.status_revoked"),
-    expired: t("apiTokens.status_expired"),
+    active:  t("agents.status_active"),
+    revoked: t("agents.status_revoked"),
+    expired: t("agents.status_expired"),
   };
 
   const statusBadgeVariant: Record<TokenStatus, "success" | "default" | "warning"> = {
@@ -349,17 +349,17 @@ export default function ApiTokensPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{t("apiTokens.title")}</h1>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{t("agents.title")}</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            {t("apiTokens.subtitle", { count: tokens.length })}
+            {t("agents.subtitle")}
           </p>
         </div>
         <Button icon={<Plus className="w-4 h-4" />} onClick={openCreate} disabled={creating}>
-          {t("apiTokens.new_token")}
+          {t("agents.new_token")}
         </Button>
       </div>
 
-      <p className="text-sm text-slate-500 dark:text-slate-400">{t("apiTokens.intro")}</p>
+      <p className="text-sm text-slate-500 dark:text-slate-400">{t("agents.intro")}</p>
 
       <div className="card overflow-hidden">
         {isLoading ? (
@@ -369,26 +369,26 @@ export default function ApiTokensPage() {
         ) : error ? (
           <div className="flex items-center gap-3 text-rose-600 p-6">
             <AlertCircle className="w-5 h-5 shrink-0" />
-            <p>{t("apiTokens.load_error")}</p>
+            <p>{t("agents.load_error")}</p>
           </div>
         ) : tokens.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-40 gap-2 text-slate-400">
             <KeyRound className="w-10 h-10 opacity-40" />
-            <p className="text-sm">{t("apiTokens.no_tokens")}</p>
-            <p className="text-xs">{t("apiTokens.no_tokens_hint")}</p>
+            <p className="text-sm">{t("agents.no_tokens")}</p>
+            <p className="text-xs">{t("agents.no_tokens_hint")}</p>
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="border-b border-slate-100 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
                 <tr>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("apiTokens.col_name")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("apiTokens.col_prefix")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("apiTokens.col_level")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("apiTokens.col_created")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("apiTokens.col_last_used")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("apiTokens.col_expires")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("apiTokens.col_status")}</th>
+                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_name")}</th>
+                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_prefix")}</th>
+                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_level")}</th>
+                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_created")}</th>
+                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_last_used")}</th>
+                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_expires")}</th>
+                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_status")}</th>
                   <th className="px-6 py-3" />
                 </tr>
               </thead>
@@ -409,7 +409,7 @@ export default function ApiTokensPage() {
                       </td>
                       <td className="px-6 py-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">{formatDate(token.created_at)}</td>
                       <td className="px-6 py-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        {token.last_used_at ? formatDate(token.last_used_at) : t("apiTokens.never")}
+                        {token.last_used_at ? formatDate(token.last_used_at) : t("agents.never")}
                       </td>
                       <td className="px-6 py-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">
                         {token.expires_at ? formatDate(token.expires_at) : "--"}
@@ -426,7 +426,7 @@ export default function ApiTokensPage() {
                               className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                             >
                               <Ban className="w-3.5 h-3.5" />
-                              {t("apiTokens.revoke")}
+                              {t("agents.revoke")}
                             </button>
                           </div>
                         )}
@@ -443,7 +443,7 @@ export default function ApiTokensPage() {
       <Modal
         isOpen={showCreate}
         onClose={closeCreate}
-        title={t("apiTokens.create_title")}
+        title={t("agents.create_title")}
         size="lg"
       >
         {showCreate && (
@@ -460,7 +460,7 @@ export default function ApiTokensPage() {
       <Modal
         isOpen={revokeTarget !== null}
         onClose={() => { if (!revokeMutation.isPending) setRevokeTarget(null); }}
-        title={t("apiTokens.revoke_confirm_title")}
+        title={t("agents.revoke_confirm_title")}
         size="sm"
         footer={
           <>
@@ -473,13 +473,13 @@ export default function ApiTokensPage() {
               loading={revokeMutation.isPending}
               onClick={() => { if (revokeTarget) revokeMutation.mutate(revokeTarget.id); }}
             >
-              {t("apiTokens.revoke")}
+              {t("agents.revoke")}
             </Button>
           </>
         }
       >
         <p className="text-sm text-slate-600 dark:text-slate-400">
-          {revokeTarget ? t("apiTokens.revoke_confirm", { name: revokeTarget.name }) : ""}
+          {revokeTarget ? t("agents.revoke_confirm", { name: revokeTarget.name }) : ""}
         </p>
       </Modal>
     </div>

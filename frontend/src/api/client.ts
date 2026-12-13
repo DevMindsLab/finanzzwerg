@@ -8,6 +8,37 @@ export const tokenStorage = {
   clear: (): void => { localStorage.removeItem(TOKEN_KEY); },
 };
 
+/**
+ * What a rejected request turns into: the server's detail as the message, plus
+ * its machine-readable code and the HTTP status when the response carried them.
+ * Callers branch on the code (e.g. "already_undone") instead of parsing text.
+ */
+export class ApiError extends Error {
+  readonly code: string | undefined;
+  readonly status: number | undefined;
+
+  constructor(message: string, code?: string, status?: number) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/** The error channel for callers: message, code and status of a failed request. A failure without a server answer has no code and no status. */
+export function apiError(err: unknown): {
+  message: string;
+  code: string | undefined;
+  status: number | undefined;
+} {
+  if (err instanceof ApiError) return { message: err.message, code: err.code, status: err.status };
+  return {
+    message: err instanceof Error ? err.message : String(err),
+    code: undefined,
+    status: undefined,
+  };
+}
+
 const client = axios.create({
   baseURL: "/api/v1",
   headers: { "Content-Type": "application/json" },
@@ -42,7 +73,12 @@ client.interceptors.response.use(
       err.response?.data?.message ||
       err.message ||
       "An unexpected error occurred";
-    return Promise.reject(new Error(message));
+    // Only what the server really sent: a plain FastAPI 404 has no code, a
+    // network failure has neither. Callers read both through `apiError`.
+    const body = err.response?.data;
+    const code = typeof body?.code === "string" ? body.code : undefined;
+    const status = typeof err.response?.status === "number" ? err.response.status : undefined;
+    return Promise.reject(new ApiError(message, code, status));
   },
 );
 

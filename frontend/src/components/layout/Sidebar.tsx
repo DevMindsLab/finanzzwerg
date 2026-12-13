@@ -9,7 +9,7 @@ import {
   Zap,
   Tag,
   Upload,
-  KeyRound,
+  Bot,
   LogOut,
   Settings,
   Sun,
@@ -87,7 +87,7 @@ export default function Sidebar({ isOpen, onClose }: SidebarProps) {
     { label: t("nav.rules"),        to: "/rules",        icon: Zap },
     { label: t("nav.categories"),   to: "/categories",   icon: Tag },
     { label: t("nav.import"),       to: "/import",       icon: Upload },
-    { label: t("nav.apiTokens"),    to: "/api-tokens",   icon: KeyRound },
+    { label: t("nav.agents"),        to: "/agents",       icon: Bot },
   ];
 
   const currentLang = i18n.resolvedLanguage ?? i18n.language;

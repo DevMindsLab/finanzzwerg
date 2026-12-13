@@ -9,7 +9,7 @@ import BudgetPage from "@/pages/BudgetPage";
 import RulesPage from "@/pages/RulesPage";
 import CategoriesPage from "@/pages/CategoriesPage";
 import ImportPage from "@/pages/ImportPage";
-import ApiTokensPage from "@/pages/ApiTokensPage";
+import AgentsPage from "@/pages/AgentsPage";
 import LoginPage from "@/pages/LoginPage";
 import RegisterPage from "@/pages/RegisterPage";
 
@@ -37,7 +37,9 @@ function AppRoutes() {
         <Route path="rules" element={<RulesPage />} />
         <Route path="categories" element={<CategoriesPage />} />
         <Route path="import" element={<ImportPage />} />
-        <Route path="api-tokens" element={<ApiTokensPage />} />
+        <Route path="agents" element={<AgentsPage />} />
+        {/* The page used to live here: bookmarks keep working. */}
+        <Route path="api-tokens" element={<Navigate to="/agents" replace />} />
       </Route>
       <Route path="*" element={<Navigate to={user ? "/dashboard" : "/login"} replace />} />
     </Routes>
