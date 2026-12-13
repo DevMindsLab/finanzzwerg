@@ -3,8 +3,9 @@ from datetime import date
 from decimal import Decimal
 
 from sqlalchemy import case, extract, func
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Query, Session, joinedload
 
+from app.core.csv_parser import _compute_hash
 from app.models.category import Category
 from app.models.transaction import Transaction, TransactionStatus
 from app.schemas.dashboard import CategoryBreakdown, MonthlyStats
@@ -12,21 +13,42 @@ from app.schemas.transaction import (
     BulkCategorize,
     TransactionCategorize,
     TransactionCreate,
-    TransactionListResponse,
+    TransactionListResponseWithRaw,
+    TransactionManualCreate,
+    TransactionResponse,
+    TransactionResponseWithRaw,
     TransactionUpdate,
 )
 
 
 class TransactionService:
-    # ── CRUD ─────────────────────────────────────────────────────────────────
+    # ── Sorting ───────────────────────────────────────────────────────────────
 
-    def get_list(
+    # Description sorts case-insensitively so "Banana" and "banana" group together.
+    _SORT_COLUMNS = {
+        "date": Transaction.date,
+        "amount": Transaction.amount,
+        "description": func.lower(Transaction.description),
+        "id": Transaction.id,
+    }
+
+    def _order_clause(self, sort: str) -> tuple:
+        """order_by clause for `field[:asc|desc]`; a bare field sorts ascending."""
+        field, _, direction = sort.partition(":")
+        column = self._SORT_COLUMNS[field]
+        primary = column.desc() if direction == "desc" else column.asc()
+        if field == "id":
+            return (primary,)
+        # Stable fallback on id so equal values keep a deterministic order.
+        return (primary, Transaction.id.desc())
+
+    # ── Filtering ─────────────────────────────────────────────────────────────
+
+    def get_filtered_query(
         self,
         db: Session,
         user_id: int,
         *,
-        page: int = 1,
-        page_size: int = 50,
         status: TransactionStatus | None = None,
         category_id: int | None = None,
         search: str | None = None,
@@ -35,12 +57,8 @@ class TransactionService:
         amount_min: Decimal | None = None,
         amount_max: Decimal | None = None,
         transaction_type: str | None = None,
-    ) -> TransactionListResponse:
-        q = (
-            db.query(Transaction)
-            .options(joinedload(Transaction.category))
-            .filter(Transaction.user_id == user_id)
-        )
+    ) -> Query:
+        q = db.query(Transaction).filter(Transaction.user_id == user_id)
 
         if status:
             q = q.filter(Transaction.status == status)
@@ -60,17 +78,60 @@ class TransactionService:
             q = q.filter(Transaction.amount > 0)
         elif transaction_type == "expense":
             q = q.filter(Transaction.amount < 0)
+        return q
 
-        total = q.count()
-        items = (
-            q.order_by(Transaction.date.desc(), Transaction.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-            .all()
+    # ── CRUD ─────────────────────────────────────────────────────────────────
+
+    def get_list(
+        self,
+        db: Session,
+        user_id: int,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        status: TransactionStatus | None = None,
+        category_id: int | None = None,
+        search: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        amount_min: Decimal | None = None,
+        amount_max: Decimal | None = None,
+        transaction_type: str | None = None,
+        sort: str = "date:desc",
+        include_raw: bool = False,
+    ) -> TransactionListResponseWithRaw:
+        """The page; raw_data is set on the items only when include_raw is asked for."""
+        q = (
+            self.get_filtered_query(
+                db,
+                user_id,
+                status=status,
+                category_id=category_id,
+                search=search,
+                date_from=date_from,
+                date_to=date_to,
+                amount_min=amount_min,
+                amount_max=amount_max,
+                transaction_type=transaction_type,
+            )
+            .options(joinedload(Transaction.category))
         )
 
-        return TransactionListResponse(
-            items=items,
+        total = q.count()
+        items = q.order_by(*self._order_clause(sort)).offset((page - 1) * page_size).limit(page_size).all()
+
+        def _item(t: Transaction) -> TransactionResponseWithRaw:
+            # Built from the plain response's dump: every defaulted field of the
+            # plain shape (e.g. the category's transaction_count) stays set.
+            # raw_data is only passed when asked for, so the list route's
+            # response_model_exclude_unset leaves it out otherwise.
+            fields = TransactionResponse.model_validate(t).model_dump()
+            if include_raw:
+                fields["raw_data"] = t.raw_data
+            return TransactionResponseWithRaw(**fields)
+
+        return TransactionListResponseWithRaw(
+            items=[_item(t) for t in items],
             total=total,
             page=page,
             page_size=page_size,
@@ -87,6 +148,33 @@ class TransactionService:
 
     def create(self, db: Session, data: TransactionCreate) -> Transaction:
         txn = Transaction(**data.model_dump())
+        db.add(txn)
+        db.commit()
+        db.refresh(txn)
+        return txn
+
+    def create_manual(self, db: Session, data: TransactionManualCreate, user_id: int) -> Transaction:
+        """A manually entered transaction.
+
+        It carries the same hash the CSV parser computes for (date, amount,
+        description), so a later import of the same row is skipped as a
+        duplicate instead of inserting a second transaction.
+
+        The amount is quantised to two decimals first: the parser hashes the
+        CSV row's text ("12.50"), so "12.5" or "1E+2" must be normalised to
+        hash the same.
+        """
+        amount = data.amount.quantize(Decimal("0.01"))
+        txn = Transaction(
+            user_id=user_id,
+            date=data.date,
+            amount=amount,
+            description=data.description,
+            category_id=data.category_id,
+            status=TransactionStatus.CATEGORIZED if data.category_id is not None else TransactionStatus.UNCATEGORIZED,
+            raw_data=None,
+            hash=_compute_hash(data.date, amount, data.description),
+        )
         db.add(txn)
         db.commit()
         db.refresh(txn)

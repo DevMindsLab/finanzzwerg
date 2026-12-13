@@ -1,11 +1,38 @@
 from datetime import date as Date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.transaction import TransactionStatus
 from app.schemas.category import CategoryResponse
 from app.schemas.guards import reject_nulls
+
+# Numeric(12,2) holds ten digits before the decimal point; a larger amount
+# overflows at the database (a 500), so the write schemas refuse it first.
+AMOUNT_COLUMN_LIMIT = Decimal("10000000000")
+AMOUNT_TOO_LARGE = "Amount must be below 9999999999.99."
+
+
+def _amount_fits_column(value: Decimal | None) -> Decimal | None:
+    """Refuse what the Numeric(12,2) column cannot hold and return the value as it is stored.
+
+    Every write path gets the same two-decimal value the database keeps, so a
+    tiny exponent such as 1E-1000027 (which slips past decimal_places) becomes
+    0.00 here instead of overflowing PostgreSQL, and the zero check of the
+    manual schema sees the stored value.
+    """
+    if value is None:
+        return value
+    try:
+        # copy_abs() does no context arithmetic: abs() would itself overflow the
+        # decimal context for a huge exponent such as 1E+1000000 and answer 500.
+        too_large = value.copy_abs() >= AMOUNT_COLUMN_LIMIT
+    except ArithmeticError as exc:  # a non-finite value never gets this far, but never a 500
+        raise ValueError(AMOUNT_TOO_LARGE) from exc
+    if too_large:
+        raise ValueError(AMOUNT_TOO_LARGE)
+    # Safe to quantise: the bound keeps the value far below the context precision.
+    return value.quantize(Decimal("0.01"))
 
 
 class TransactionBase(BaseModel):
@@ -31,6 +58,7 @@ class TransactionUpdate(BaseModel):
 
     # category_id is nullable: null unlinks the transaction from its category.
     _required_fields = reject_nulls("date", "amount", "description", "status")
+    _check_amount = field_validator("amount")(_amount_fits_column)
 
 
 class TransactionCategorize(BaseModel):
@@ -64,3 +92,40 @@ class TransactionListResponse(BaseModel):
     page: int
     page_size: int
     pages: int
+
+
+class TransactionResponseWithRaw(TransactionResponse):
+    """List item with the import's original row; only sent when asked for."""
+
+    raw_data: dict | None = None
+
+
+class TransactionListResponseWithRaw(BaseModel):
+    """Same shape as TransactionListResponse, items carry raw_data."""
+
+    items: list[TransactionResponseWithRaw]
+    total: int
+    page: int
+    page_size: int
+    pages: int
+
+
+class TransactionManualCreate(TransactionBase):
+    """Body of POST /transactions/ — the manual entry dialog's payload."""
+
+    category_id: int | None = None
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _strip_description(cls, value: str) -> str:
+        return value.strip() if isinstance(value, str) else value
+
+    _check_amount = field_validator("amount")(_amount_fits_column)
+
+    @model_validator(mode="after")
+    def _validate_manual_entry(self) -> "TransactionManualCreate":
+        if self.amount == 0:
+            raise ValueError("Amount must not be zero.")
+        if not self.description:
+            raise ValueError("Description must not be empty.")
+        return self
