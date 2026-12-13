@@ -6,11 +6,13 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import ObjectDeletedError
 
+from app.api.errors import ApiError
 from app.core.security import decode_access_token
 from app.database import SessionLocal
 from app.models.user import User
 from app.services.auth_service import auth_service
 from app.services.category_service import category_service
+from app.services.rate_limit_service import rate_limiter
 from app.services.token_service import ALL_SCOPES, PREFIX, has_valid_scopes, token_service
 
 _bearer = HTTPBearer(auto_error=False)
@@ -65,6 +67,10 @@ def get_auth_context(
     gone by the time it is read: its owner deleted the account on another
     connection in the instant after the throttle write. A paused token is valid
     but out of service: it answers 401 `Token is paused.` until resumed.
+
+    An agent token that passed all of that counts against its rate limit: above
+    it the request answers 429 with `Retry-After`. Nothing that failed on the
+    way here counts, and a user session never does.
     """
     if credentials is None:
         raise _unauthorized("Not authenticated.")
@@ -83,6 +89,14 @@ def get_auth_context(
         user = auth_service.get_by_id(db, row.user_id)
         if not user or not user.is_active:
             raise _unauthorized("User not found or inactive.")
+        retry_after = rate_limiter.check(row.id)
+        if retry_after is not None:
+            raise ApiError(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Rate limit exceeded.",
+                headers={"Retry-After": str(retry_after)},
+            )
         ctx = AuthContext(user=user, actor="agent", token_id=row.id, scopes=frozenset(scopes))
     else:
         user_id = decode_access_token(secret)
