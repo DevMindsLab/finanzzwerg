@@ -22,7 +22,15 @@ const MAX_OTHER_FIELDS = 2;
 /** What the open dialog is about: one entry (which undoes its whole request) or everything from a group on. */
 type UndoDialog =
   | { kind: "entry"; group: AuditGroup; entry: AuditEntry }
-  | { kind: "since"; group: AuditGroup; count: number; more: boolean };
+  | {
+      kind: "since";
+      group: AuditGroup;
+      /** Changes loaded down to this group; only meaningful while no agent filter narrows the list. */
+      count: number;
+      more: boolean;
+      /** The list was filtered by agent when the dialog opened: the undo still covers every agent, so the count of the filtered list is not shown. */
+      filtered: boolean;
+    };
 
 /** The undo errors by code; anything else shows the server's detail. A coded error is final for this dialog: retrying cannot change the answer. */
 function undoError(t: TFunction, code: string | undefined, message: string): { text: string; detail?: string; final: boolean } {
@@ -126,14 +134,12 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
     return String(value);
   };
 
-  /** The change of one row in short: created or removed, then the important fields, then up to two more. */
+  /** The change of one row in short: the important fields, then up to two more. The action label says whether it was created or removed. */
   const changeParts = (entry: AuditEntry): string[] => {
     const changes = fieldChanges(entry);
     const important = changes.filter((c) => (IMPORTANT_FIELDS as readonly string[]).includes(c.field));
     const others = changes.filter((c) => !(IMPORTANT_FIELDS as readonly string[]).includes(c.field)).slice(0, MAX_OTHER_FIELDS);
     const parts: string[] = [];
-    if (entry.before === null) parts.push(t("agents.activity.created"));
-    if (entry.after === null) parts.push(t("agents.activity.deleted"));
     for (const change of [...important, ...others]) {
       const label = t(fieldKey(change.field), { defaultValue: change.field });
       if (entry.before === null) parts.push(`${label}: ${formatValue(change.field, change.after)}`);
@@ -207,46 +213,47 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
               const counts = countActions(group.entries);
               return (
                 <li key={group.newestId} className="px-4 py-4 sm:px-6">
-                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                  {/* Header: what happened and the undo button. The badges wrap inside the left block, so the button stays on the right at every length. */}
+                  <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+                    <div className="flex min-w-[16rem] flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 text-sm">
                       <span className="font-medium text-slate-800 dark:text-slate-100">{formatDateTime(group.createdAt)}</span>
                       <span className="text-slate-500 dark:text-slate-400">{agentName(group)}</span>
                       <span className="text-slate-500 dark:text-slate-400">
                         · {t("agents.activity.changes", { count: group.entries.length })}
                       </span>
-                      {allUndone && <Badge variant="default">{t("agents.activity.undone_badge")}</Badge>}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
                       {counts.map(({ action, count }) => (
                         <Badge key={action} variant="info">
                           {t(actionKey(action), { defaultValue: action })}
                           {count > 1 ? ` × ${count}` : ""}
                         </Badge>
                       ))}
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        icon={<Undo2 className="w-3.5 h-3.5" />}
-                        disabled={!canUndoFrom(group) || undoMutation.isPending}
-                        title={
-                          canUndoFrom(group)
-                            ? undefined
-                            : group.entries[0].undone
-                              ? t("agents.activity.undo_error_already_undone")
-                              : t("agents.activity.undo_disabled_hint")
-                        }
-                        onClick={() =>
-                          openDialog({
-                            kind: "since",
-                            group,
-                            count: entries.filter((entry) => entry.id <= group.newestId).length,
-                            more: Boolean(query.hasNextPage),
-                          })
-                        }
-                      >
-                        {t("agents.activity.undo_all")}
-                      </Button>
+                      {allUndone && <Badge variant="default">{t("agents.activity.undone_badge")}</Badge>}
                     </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="ml-auto shrink-0"
+                      icon={<Undo2 className="w-3.5 h-3.5" />}
+                      disabled={!canUndoFrom(group) || undoMutation.isPending}
+                      title={
+                        canUndoFrom(group)
+                          ? undefined
+                          : group.entries[0].undone
+                            ? t("agents.activity.undo_error_already_undone")
+                            : t("agents.activity.undo_disabled_hint")
+                      }
+                      onClick={() =>
+                        openDialog({
+                          kind: "since",
+                          group,
+                          count: entries.filter((entry) => entry.id <= group.newestId).length,
+                          more: Boolean(query.hasNextPage),
+                          filtered: filter !== "",
+                        })
+                      }
+                    >
+                      {t("agents.activity.undo_all")}
+                    </Button>
                   </div>
 
                   <ul className="mt-3 space-y-1">
@@ -342,7 +349,9 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
             ) : (
               <>
                 <p className="text-slate-600 dark:text-slate-400">
-                  {t("agents.activity.undo_all_intro", { count: dialog.count, time: formatDateTime(dialog.group.createdAt), agent: agentName(dialog.group) })}
+                  {dialog.filtered
+                    ? t("agents.activity.undo_all_intro_filtered", { time: formatDateTime(dialog.group.createdAt), agent: agentName(dialog.group) })
+                    : t("agents.activity.undo_all_intro", { count: dialog.count, time: formatDateTime(dialog.group.createdAt), agent: agentName(dialog.group) })}
                 </p>
                 {dialog.more && (
                   <div className="flex items-start gap-2 text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">

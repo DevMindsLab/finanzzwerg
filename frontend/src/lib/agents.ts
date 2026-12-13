@@ -158,13 +158,20 @@ export function overridesOf(draft: LimitsDraft): TokenLimits | null {
   return Object.keys(out).length > 0 ? out : null;
 }
 
-/** The stored overrides without their missing keys, for a comparison with the form's object. */
+/**
+ * The stored overrides in the form's own terms, so both sides compare equal
+ * when they mean the same: a stored allow_delete of null removes the limit
+ * (deletes allowed, which the form shows as on) and false is the default,
+ * which the form never sends.
+ */
 function storedOverrides(stored: TokenLimits | null): TokenLimits {
   const out: TokenLimits = {};
   if (!stored) return out;
   for (const key of Object.keys(stored) as (keyof TokenLimits)[]) {
     if (stored[key] !== undefined) (out as Record<string, unknown>)[key] = stored[key];
   }
+  if (out.allow_delete === null) out.allow_delete = true;
+  if (out.allow_delete === false) delete out.allow_delete;
   return out;
 }
 

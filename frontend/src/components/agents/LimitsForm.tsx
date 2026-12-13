@@ -130,11 +130,15 @@ export default function LimitsForm({ token, disabled }: { token: ApiToken; disab
         {NUMERIC_LIMIT_KEYS.map((key) => {
           const field = draft[key];
           const parsed = field.mode === "custom" ? parseLimitValue(key, field.value) : null;
+          // The texts that belong to this field's controls: what is in force (and will be after saving), and the error of its custom value.
+          const noteId = `limit-${key}-${token.id}-note`;
+          const errorId = `limit-${key}-${token.id}-error`;
+          const invalid = parsed !== null && !parsed.ok;
           return (
             <div key={key} className="py-3 first:pt-0 last:pb-0">
               <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
                 <span className="text-sm font-medium text-slate-700 dark:text-slate-200">{t(`agents.limit_${key}`)}</span>
-                <span className="text-xs text-slate-500 dark:text-slate-400">
+                <span id={noteId} className="text-xs text-slate-500 dark:text-slate-400">
                   {t("agents.in_force")}: {limitText(key, token.effective_limits?.[key] ?? null)}
                   {fieldChanged(key) && (
                     <>
@@ -153,6 +157,7 @@ export default function LimitsForm({ token, disabled }: { token: ApiToken; disab
                       checked={field.mode === mode}
                       onChange={() => setMode(key, mode)}
                       disabled={locked}
+                      aria-describedby={noteId}
                       className={radioClass}
                     />
                     {t(`agents.mode_${mode}`)}
@@ -167,13 +172,14 @@ export default function LimitsForm({ token, disabled }: { token: ApiToken; disab
                     inputMode={key === "max_bulk" || key === "daily_writes" ? "numeric" : "decimal"}
                     placeholder={t(`agents.limit_${key}_placeholder`)}
                     aria-label={t(`agents.limit_${key}`)}
-                    aria-invalid={parsed !== null && !parsed.ok}
-                    className={cn(inputClass, parsed !== null && !parsed.ok && "border-rose-400 focus:border-rose-400 focus:ring-rose-400")}
+                    aria-invalid={invalid}
+                    aria-describedby={invalid ? `${noteId} ${errorId}` : noteId}
+                    className={cn(inputClass, invalid && "border-rose-400 focus:border-rose-400 focus:ring-rose-400")}
                   />
                 )}
               </div>
-              {parsed !== null && !parsed.ok && (
-                <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{t(parsed.errorKey)}</p>
+              {invalid && (
+                <p id={errorId} className="mt-1 text-xs text-rose-600 dark:text-rose-400">{t(parsed.errorKey)}</p>
               )}
             </div>
           );

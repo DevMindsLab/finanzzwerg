@@ -6,7 +6,7 @@ import { Ban, Pencil, X } from "lucide-react";
 import { apiError } from "@/api/client";
 import { pauseToken, resumeToken, updateToken } from "@/api/tokens";
 import type { ApiToken } from "@/types";
-import { TIERS, tierOf, tokenState, type TokenState } from "@/lib/agents";
+import { TIERS, tierOf, tokenState, type Tier, type TokenState } from "@/lib/agents";
 import { cn, formatDate, formatDateTime } from "@/lib/utils";
 import Badge from "@/components/ui/Badge";
 import Button from "@/components/ui/Button";
@@ -93,13 +93,49 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
   });
 
   const busy = nameMutation.isPending || tierMutation.isPending || pauseMutation.isPending;
-  const activeTier = tier ?? TIERS[0];
+  const tierLocked = revoked || tierMutation.isPending;
+  // The option a Tab reaches: the active one, or the first when the scopes match no tier.
+  const tabStopId = tier?.id ?? TIERS[0].id;
+  const descId = `tier-desc-${token.id}`;
+
+  /** Changing the tier is a write; the active option and the ones the server cannot grant are left alone. */
+  const chooseTier = (candidate: Tier) => {
+    if (tierLocked || !candidate.unlocked || candidate.id === tier?.id) return;
+    tierMutation.mutate(candidate.scopes);
+  };
+
+  /** The keys of a radio group: the arrows move to the neighbouring option (wrapping around) and select it. */
+  const onTierKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let target: number;
+    switch (event.key) {
+      case "ArrowRight":
+      case "ArrowDown":
+        target = (index + 1) % TIERS.length;
+        break;
+      case "ArrowLeft":
+      case "ArrowUp":
+        target = (index - 1 + TIERS.length) % TIERS.length;
+        break;
+      case "Home":
+        target = 0;
+        break;
+      case "End":
+        target = TIERS.length - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const option = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[target];
+    option?.focus();
+    chooseTier(TIERS[target]);
+  };
 
   return (
     <article className="card p-5 space-y-5">
-      {/* Header: name, prefix, dates, state, pause, revoke */}
+      {/* Header: name, prefix, dates, state, pause, revoke. The name block keeps its minimum width; the controls wrap below it otherwise. */}
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-56 flex-1">
           {editingName ? (
             <form onSubmit={submitName} className="flex flex-wrap items-center gap-2">
               <input
@@ -120,7 +156,7 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
             </form>
           ) : (
             <div className="flex items-center gap-1.5">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white truncate">{token.name}</h3>
+              <h3 title={token.name} className="text-base font-semibold text-slate-900 dark:text-white truncate">{token.name}</h3>
               {!revoked && (
                 <button
                   type="button"
@@ -148,7 +184,7 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <div className="ml-auto flex flex-wrap items-center gap-x-4 gap-y-2">
           <Badge variant={stateBadge[state]}>{t(`agents.status_${state}`)}</Badge>
           <div className="flex items-center gap-2">
             <Switch
@@ -168,7 +204,7 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
         </div>
       </div>
 
-      {/* Tier + scopes */}
+      {/* Tier + scopes: a radio group with roving tabindex, so exactly one option is a tab stop and the arrows move between them. */}
       <div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-sm font-medium text-slate-700 dark:text-slate-300">{t("agents.label_level")}</span>
@@ -177,21 +213,26 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
         <div
           role="radiogroup"
           aria-label={t("agents.label_level")}
+          aria-describedby={descId}
           className="mt-2 grid grid-cols-3 overflow-hidden rounded-lg border border-slate-300 dark:border-slate-600 divide-x divide-slate-300 dark:divide-slate-600 bg-white dark:bg-slate-800"
         >
-          {TIERS.map((candidate) => {
+          {TIERS.map((candidate, index) => {
             const active = tier?.id === candidate.id;
+            // Not the disabled attribute: the active option must stay focusable, and a request in flight must not drop the focus.
+            const unavailable = !candidate.unlocked || tierLocked;
             return (
               <button
                 key={candidate.id}
                 type="button"
                 role="radio"
                 aria-checked={active}
-                disabled={!candidate.unlocked || revoked || tierMutation.isPending || active}
-                onClick={() => tierMutation.mutate(candidate.scopes)}
+                aria-disabled={unavailable || undefined}
+                tabIndex={candidate.id === tabStopId ? 0 : -1}
+                onClick={() => chooseTier(candidate)}
+                onKeyDown={(event) => onTierKeyDown(event, index)}
                 title={!candidate.unlocked ? t("agents.level_locked") : undefined}
                 className={cn(
-                  "min-w-0 px-3 py-2 text-left text-sm transition-colors disabled:cursor-not-allowed",
+                  "min-w-0 px-3 py-2 text-left text-sm transition-colors aria-disabled:cursor-not-allowed",
                   active
                     ? "bg-brand-50 dark:bg-brand-900/40 text-brand-700 dark:text-brand-200"
                     : "text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50",
@@ -206,7 +247,10 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
             );
           })}
         </div>
-        <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">{t(`${activeTier.labelKey}_desc`)}</p>
+        {/* Custom scopes get a neutral text: the description of a level would promise the wrong thing. */}
+        <p id={descId} className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+          {t(tier === null ? "agents.level_custom_desc" : `${tier.labelKey}_desc`)}
+        </p>
         <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span>{t("agents.label_scopes")}:</span>
           <ScopeChips scopes={token.scopes} />
