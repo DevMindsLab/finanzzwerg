@@ -1,0 +1,127 @@
+"""The write path of an agent token: the change and its audit rows in ONE transaction.
+
+Services commit by themselves. For an agent request the router hands them a
+session whose `commit()` only flushes (`agent_transaction`), adds the audit
+rows, and commits once; any exception rolls the whole write back. The capture
+helpers turn a row into plain data (amounts as decimal strings, dates as ISO)
+for the `before` and `after` of an entry.
+"""
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from decimal import Decimal
+from typing import TYPE_CHECKING
+
+from sqlalchemy.orm import Session
+
+from app.models.api_token import ApiToken
+from app.services.audit_service import audit_service
+
+if TYPE_CHECKING:
+    from fastapi import Request
+
+    from app.api.deps import AuthContext
+    from app.models.budget import Budget
+    from app.models.category import Category
+    from app.models.csv_preset import CSVPreset
+    from app.models.rule import Rule
+    from app.models.transaction import Transaction
+
+
+def _amount(value: Decimal) -> str:
+    return str(Decimal(value).quantize(Decimal("0.01")))
+
+
+def capture_transaction(txn: Transaction) -> dict:
+    return {
+        "date": txn.date.isoformat(),
+        "amount": _amount(txn.amount),
+        "description": txn.description,
+        "category_id": txn.category_id,
+        "status": txn.status.value,
+    }
+
+
+def capture_rule(rule: Rule) -> dict:
+    return {
+        "name": rule.name,
+        "pattern": rule.pattern,
+        "match_type": rule.match_type.value,
+        "category_id": rule.category_id,
+        "is_active": rule.is_active,
+        "priority": rule.priority,
+    }
+
+
+def capture_category(category: Category) -> dict:
+    return {"name": category.name, "color": category.color, "is_income": category.is_income, "is_default": category.is_default}
+
+
+def capture_budget(budget: Budget) -> dict:
+    return {"amount": _amount(budget.amount), "category_id": budget.category_id}
+
+
+def capture_preset(preset: CSVPreset) -> dict:
+    return {"name": preset.name, "is_default": preset.is_default}
+
+
+class FlushOnlySession:
+    """What the services see during an agent write: their `commit()` only flushes, everything else is the real session's."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def commit(self) -> None:
+        self._session.flush()
+
+    def __getattr__(self, name: str):
+        if name == "_session":
+            raise AttributeError(name)
+        return getattr(self._session, name)
+
+
+@contextmanager
+def agent_transaction(db: Session) -> Iterator[FlushOnlySession]:
+    """Yield the flush-only view of `db`: committed once after the audit rows, rolled back on any exception."""
+    try:
+        yield FlushOnlySession(db)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def agent_token(db: Session, ctx: AuthContext) -> ApiToken:
+    """The row of the acting token, for its limits."""
+    token = None if ctx.token_id is None else db.get(ApiToken, ctx.token_id)
+    if token is None:
+        raise ValueError("Only an agent context with its token row has limits.")
+    return token
+
+
+def audit_rows(
+    db: Session,
+    ctx: AuthContext,
+    request: Request,
+    action: str,
+    resource_type: str,
+    changes: Iterable[tuple[int, dict | None, dict | None]],
+) -> None:
+    """One entry per `(resource_id, before, after)`, all with this request's id, in the caller's transaction."""
+    for resource_id, before, after in changes:
+        audit_service.record(db, ctx, action, resource_type, resource_id, before, after, request.state.request_id)
+
+
+class RuleApplyAudit:
+    """Handed to the rule engine as `before_change`: it is called right before the engine changes a transaction."""
+
+    def __init__(self) -> None:
+        self.changes: list[tuple[Transaction, dict]] = []
+
+    def __call__(self, txn: Transaction) -> None:
+        self.changes.append((txn, capture_transaction(txn)))
+
+    def rows(self) -> list[tuple[int, dict, dict]]:
+        """`(id, before, after)` for every transaction the engine changed; read after the apply ran."""
+        return [(txn.id, before, capture_transaction(txn)) for txn, before in self.changes]

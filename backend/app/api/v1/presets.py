@@ -1,9 +1,10 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser
+from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
 from app.models.user import User
 from app.schemas.import_job import CSVPresetCreate, CSVPresetResponse, CSVPresetUpdate
+from app.services.agent_writes import agent_transaction, audit_rows, capture_preset
 from app.services.preset_service import preset_service
 
 router = APIRouter()
@@ -21,13 +22,23 @@ def list_presets(db: Session = DB, current_user: User = CurrentUser):
     summary="Create a CSV preset",
     operation_id="presets_create",
 )
-def create_preset(data: CSVPresetCreate, db: Session = DB, current_user: User = CurrentUser):
-    if preset_service.get_by_name(db, data.name, current_user.id):
+def create_preset(
+    data: CSVPresetCreate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    if preset_service.get_by_name(db, data.name, ctx.user.id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"A preset named '{data.name}' already exists.",
         )
-    return preset_service.create(db, data, current_user.id)
+    if ctx.actor == "user":
+        return preset_service.create(db, data, ctx.user.id)
+    with agent_transaction(db) as session:
+        preset = preset_service.create(session, data, ctx.user.id)
+        audit_rows(session, ctx, request, "preset.create", "preset", [(preset.id, None, capture_preset(preset))])
+    return preset
 
 
 @router.put(
@@ -36,18 +47,30 @@ def create_preset(data: CSVPresetCreate, db: Session = DB, current_user: User = 
     summary="Update a CSV preset",
     operation_id="presets_update",
 )
-def update_preset(preset_id: int, data: CSVPresetUpdate, db: Session = DB, current_user: User = CurrentUser):
-    preset = preset_service.get_by_id(db, preset_id, current_user.id)
+def update_preset(
+    preset_id: int,
+    data: CSVPresetUpdate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    preset = preset_service.get_by_id(db, preset_id, ctx.user.id)
     if not preset:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preset not found.")
     if data.name and data.name != preset.name:
-        existing = preset_service.get_by_name(db, data.name, current_user.id)
+        existing = preset_service.get_by_name(db, data.name, ctx.user.id)
         if existing:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"A preset named '{data.name}' already exists.",
             )
-    return preset_service.update(db, preset, data)
+    if ctx.actor == "user":
+        return preset_service.update(db, preset, data)
+    with agent_transaction(db) as session:
+        before = capture_preset(preset)
+        updated = preset_service.update(session, preset, data)
+        audit_rows(session, ctx, request, "preset.update", "preset", [(preset_id, before, capture_preset(updated))])
+    return updated
 
 
 @router.post(
@@ -79,8 +102,14 @@ def clear_default_preset(db: Session = DB, current_user: User = CurrentUser):
     summary="Delete a CSV preset",
     operation_id="presets_delete",
 )
-def delete_preset(preset_id: int, db: Session = DB, current_user: User = CurrentUser):
-    preset = preset_service.get_by_id(db, preset_id, current_user.id)
+def delete_preset(preset_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
+    preset = preset_service.get_by_id(db, preset_id, ctx.user.id)
     if not preset:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preset not found.")
-    preset_service.delete(db, preset)
+    if ctx.actor == "user":
+        preset_service.delete(db, preset)
+        return
+    with agent_transaction(db) as session:
+        before = capture_preset(preset)
+        preset_service.delete(session, preset)
+        audit_rows(session, ctx, request, "preset.delete", "preset", [(preset_id, before, None)])

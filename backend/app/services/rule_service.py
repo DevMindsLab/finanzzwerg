@@ -14,6 +14,7 @@ Supported match types:
 """
 
 import logging
+from collections.abc import Callable
 
 import regex
 from sqlalchemy.orm import Session
@@ -46,6 +47,10 @@ class RuleService:
 
     def get_by_id(self, db: Session, rule_id: int, user_id: int) -> Rule | None:
         return db.query(Rule).filter(Rule.id == rule_id, Rule.user_id == user_id).first()
+
+    def get_by_category(self, db: Session, category_id: int, user_id: int) -> list[Rule]:
+        """The user's rules pointing at the category, by id (what its delete removes)."""
+        return db.query(Rule).filter(Rule.category_id == category_id, Rule.user_id == user_id).order_by(Rule.id).all()
 
     def create(self, db: Session, data: RuleCreate, user_id: int) -> Rule:
         # Sync endpoint -> threadpool: the compile guard spawns a child, so it
@@ -136,8 +141,14 @@ class RuleService:
         db: Session,
         user_id: int,
         transaction_ids: list[int] | None = None,
+        *,
+        before_change: Callable[[Transaction], None] | None = None,
     ) -> int:
-        """Apply all active rules to uncategorized transactions for a user."""
+        """Apply all active rules to uncategorized transactions for a user.
+
+        `before_change`, when given, is called with each transaction right
+        before it changes (the audit trail takes its "before" there).
+        """
         rules = self.get_all(db, user_id, active_only=True)
         if not rules:
             return 0
@@ -156,6 +167,8 @@ class RuleService:
         for txn in transactions:
             rule = self.find_matching_rule(rules, txn.description, cache)
             if rule:
+                if before_change is not None:
+                    before_change(txn)
                 txn.category_id = rule.category_id
                 txn.status = TransactionStatus.CATEGORIZED
                 categorized += 1
@@ -166,7 +179,13 @@ class RuleService:
         logger.info("Rule engine: %d/%d transactions categorized", categorized, len(transactions))
         return categorized
 
-    def reapply_all_rules(self, db: Session, user_id: int) -> int:
+    def reapply_all_rules(
+        self,
+        db: Session,
+        user_id: int,
+        *,
+        before_change: Callable[[Transaction], None] | None = None,
+    ) -> int:
         """Apply all active rules to all transactions except ignored ones, overriding existing categorizations."""
         rules = self.get_all(db, user_id, active_only=True)
         if not rules:
@@ -184,6 +203,8 @@ class RuleService:
             rule = self.find_matching_rule(rules, txn.description, cache)
             if rule:
                 if txn.category_id != rule.category_id or txn.status != TransactionStatus.CATEGORIZED:
+                    if before_change is not None:
+                        before_change(txn)
                     txn.category_id = rule.category_id
                     txn.status = TransactionStatus.CATEGORIZED
                     updated += 1

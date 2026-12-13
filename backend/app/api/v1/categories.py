@@ -1,10 +1,13 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser
+from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
 from app.models.user import User
 from app.schemas.category import CategoryCreate, CategoryResponse, CategoryUpdate
+from app.services.agent_writes import agent_transaction, audit_rows, capture_category, capture_rule, capture_transaction
 from app.services.category_service import category_service
+from app.services.rule_service import rule_service
+from app.services.transaction_service import transaction_service
 
 router = APIRouter()
 
@@ -32,13 +35,23 @@ def list_categories(db: Session = DB, current_user: User = CurrentUser):
     summary="Create a category",
     operation_id="categories_create",
 )
-def create_category(data: CategoryCreate, db: Session = DB, current_user: User = CurrentUser):
-    if category_service.get_by_name(db, data.name, current_user.id):
+def create_category(
+    data: CategoryCreate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    if category_service.get_by_name(db, data.name, ctx.user.id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Category '{data.name}' already exists.",
         )
-    return category_service.create(db, data, current_user.id)
+    if ctx.actor == "user":
+        return category_service.create(db, data, ctx.user.id)
+    with agent_transaction(db) as session:
+        cat = category_service.create(session, data, ctx.user.id)
+        audit_rows(session, ctx, request, "category.create", "category", [(cat.id, None, capture_category(cat))])
+    return cat
 
 
 @router.get(
@@ -62,15 +75,29 @@ def get_category(category_id: int, db: Session = DB, current_user: User = Curren
     summary="Update a category",
     operation_id="categories_update",
 )
-def update_category(category_id: int, data: CategoryUpdate, db: Session = DB, current_user: User = CurrentUser):
+def update_category(
+    category_id: int,
+    data: CategoryUpdate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
     if data.name:
-        existing = category_service.get_by_name(db, data.name, current_user.id)
+        existing = category_service.get_by_name(db, data.name, ctx.user.id)
         if existing and existing.id != category_id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Category '{data.name}' already exists.",
             )
-    cat = category_service.update(db, category_id, data, current_user.id)
+    if ctx.actor == "user":
+        cat = category_service.update(db, category_id, data, ctx.user.id)
+    else:
+        with agent_transaction(db) as session:
+            cat = category_service.get_by_id(session, category_id, ctx.user.id)
+            if cat is not None:
+                before = capture_category(cat)
+                cat = category_service.update(session, category_id, data, ctx.user.id)
+                audit_rows(session, ctx, request, "category.update", "category", [(category_id, before, capture_category(cat))])
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found.")
     return cat
@@ -82,8 +109,8 @@ def update_category(category_id: int, data: CategoryUpdate, db: Session = DB, cu
     summary="Delete a category",
     operation_id="categories_delete",
 )
-def delete_category(category_id: int, db: Session = DB, current_user: User = CurrentUser):
-    cat = category_service.get_by_id(db, category_id, current_user.id)
+def delete_category(category_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
+    cat = category_service.get_by_id(db, category_id, ctx.user.id)
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found.")
     if cat.is_default:
@@ -91,4 +118,20 @@ def delete_category(category_id: int, db: Session = DB, current_user: User = Cur
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Default categories cannot be deleted.",
         )
-    category_service.delete(db, category_id, current_user.id)
+    if ctx.actor == "user":
+        category_service.delete(db, category_id, ctx.user.id)
+        return
+    # The delete reaches further than the category: its transactions go back to
+    # the inbox and its rules are removed by the database. Each of those rows
+    # gets its own entry, next to the category's.
+    with agent_transaction(db) as session:
+        before = capture_category(cat)
+        unlinked = [(t.id, capture_transaction(t)) for t in category_service.get_transactions(session, category_id, ctx.user.id)]
+        removed = [(r.id, capture_rule(r)) for r in rule_service.get_by_category(session, category_id, ctx.user.id)]
+        category_service.delete(session, category_id, ctx.user.id)
+        # The service's bulk UPDATE bypasses the identity map: expire and read the rows fresh.
+        session.expire_all()
+        after = {t.id: capture_transaction(t) for t in transaction_service.get_by_ids(session, [i for i, _ in unlinked], ctx.user.id)}
+        audit_rows(session, ctx, request, "category.delete", "category", [(category_id, before, None)])
+        audit_rows(session, ctx, request, "transaction.update", "transaction", [(i, b, after[i]) for i, b in unlinked])
+        audit_rows(session, ctx, request, "rule.delete", "rule", [(i, b, None) for i, b in removed])

@@ -1,11 +1,12 @@
 from datetime import date
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser, require_owned_category
+from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context, require_owned_category
 from app.models.user import User
 from app.schemas.budget import BudgetCreate, BudgetResponse, BudgetUpdate
+from app.services.agent_writes import agent_transaction, audit_rows, capture_budget
 from app.services.budget_service import budget_service
 
 router = APIRouter()
@@ -36,28 +37,50 @@ def list_budgets(
     summary="Create a budget",
     operation_id="budgets_create",
 )
-def create_budget(data: BudgetCreate, db: Session = DB, current_user: User = CurrentUser):
-    require_owned_category(db, data.category_id, current_user.id)
-    if budget_service.get_by_category(db, data.category_id, current_user.id):
+def create_budget(
+    data: BudgetCreate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    require_owned_category(db, data.category_id, ctx.user.id)
+    if budget_service.get_by_category(db, data.category_id, ctx.user.id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A budget for this category already exists.",
         )
+    if ctx.actor == "user":
+        budget = budget_service.create(db, data, ctx.user.id)
+    else:
+        with agent_transaction(db) as session:
+            budget = budget_service.create(session, data, ctx.user.id)
+            audit_rows(session, ctx, request, "budget.create", "budget", [(budget.id, None, capture_budget(budget))])
     today = date.today()
-    budget = budget_service.create(db, data, current_user.id)
-    full = budget_service.get_by_id(db, budget.id, current_user.id)
-    spent = budget_service._spending(db, budget.category_id, today.year, today.month, current_user.id)
+    full = budget_service.get_by_id(db, budget.id, ctx.user.id)
+    spent = budget_service._spending(db, budget.category_id, today.year, today.month, ctx.user.id)
     return budget_service._to_response(full, spent)
 
 
 @router.put("/{budget_id}", response_model=BudgetResponse, summary="Update a budget", operation_id="budgets_update")
-def update_budget(budget_id: int, data: BudgetUpdate, db: Session = DB, current_user: User = CurrentUser):
-    budget = budget_service.get_by_id(db, budget_id, current_user.id)
+def update_budget(
+    budget_id: int,
+    data: BudgetUpdate,
+    request: Request,
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    budget = budget_service.get_by_id(db, budget_id, ctx.user.id)
     if not budget:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Budget not found.")
     today = date.today()
-    updated = budget_service.update(db, budget, data)
-    spent = budget_service._spending(db, updated.category_id, today.year, today.month, current_user.id)
+    if ctx.actor == "user":
+        updated = budget_service.update(db, budget, data)
+    else:
+        with agent_transaction(db) as session:
+            before = capture_budget(budget)
+            updated = budget_service.update(session, budget, data)
+            audit_rows(session, ctx, request, "budget.update", "budget", [(budget_id, before, capture_budget(updated))])
+    spent = budget_service._spending(db, updated.category_id, today.year, today.month, ctx.user.id)
     return budget_service._to_response(updated, spent)
 
 
@@ -67,8 +90,14 @@ def update_budget(budget_id: int, data: BudgetUpdate, db: Session = DB, current_
     summary="Delete a budget",
     operation_id="budgets_delete",
 )
-def delete_budget(budget_id: int, db: Session = DB, current_user: User = CurrentUser):
-    budget = budget_service.get_by_id(db, budget_id, current_user.id)
+def delete_budget(budget_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
+    budget = budget_service.get_by_id(db, budget_id, ctx.user.id)
     if not budget:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Budget not found.")
-    budget_service.delete(db, budget)
+    if ctx.actor == "user":
+        budget_service.delete(db, budget)
+        return
+    with agent_transaction(db) as session:
+        before = capture_budget(budget)
+        budget_service.delete(session, budget)
+        audit_rows(session, ctx, request, "budget.delete", "budget", [(budget_id, before, None)])

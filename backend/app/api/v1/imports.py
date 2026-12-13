@@ -1,12 +1,13 @@
 import os
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser
+from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
 from app.config import settings
 from app.models.user import User
 from app.schemas.import_job import CSVProfile, ImportJobResponse
+from app.services.agent_writes import agent_transaction, audit_rows
 from app.services.import_service import import_service
 
 router = APIRouter()
@@ -69,7 +70,7 @@ async def upload_csv(
     description_join: str = " | ",
     negate_amount: bool = False,
     db: Session = DB,
-    current_user: User = CurrentUser,
+    ctx: AuthContext = Depends(get_auth_context),
 ):
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(
@@ -119,7 +120,13 @@ async def upload_csv(
     # Only the file's name, for either separator: the browser may send a full path.
     # Cut to what import_jobs.filename holds (255 characters).
     file_name = os.path.basename(file.filename.replace("\\", "/"))[:255]
-    job = import_service.create_job(db, file_name, profile, current_user.id)
+    if ctx.actor == "user":
+        job = import_service.create_job(db, file_name, profile, ctx.user.id)
+    else:
+        # Only the start is the agent's write; the job itself runs later, on its own.
+        with agent_transaction(db) as session:
+            job = import_service.create_job(session, file_name, profile, ctx.user.id)
+            audit_rows(session, ctx, request, "import.start", "import_job", [(job.id, None, {"filename": file_name})])
     background_tasks.add_task(_run_import, job.id, content)
     return job
 
