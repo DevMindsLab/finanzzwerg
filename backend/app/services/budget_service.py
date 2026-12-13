@@ -7,14 +7,14 @@ from sqlalchemy.orm import Session
 
 from app.models.budget import Budget
 from app.models.category import Category
-from app.models.transaction import Transaction
+from app.models.transaction import Transaction, TransactionStatus
 from app.schemas.budget import BudgetCreate, BudgetResponse, BudgetUpdate
 from app.schemas.category import CategoryResponse
 
 
 class BudgetService:
     def _spending(self, db: Session, category_id: int, year: int, month: int, user_id: int) -> Decimal:
-        """Sum of expense amounts (absolute) for a category in the given month."""
+        """Sum of expense amounts (absolute) for a category in the given month, ignored transactions excluded."""
         first = date(year, month, 1)
         last = date(year, month, monthrange(year, month)[1])
         result = (
@@ -22,6 +22,7 @@ class BudgetService:
             .filter(
                 Transaction.user_id == user_id,
                 Transaction.category_id == category_id,
+                Transaction.status != TransactionStatus.IGNORED,
                 Transaction.amount < 0,
                 Transaction.date >= first,
                 Transaction.date <= last,
