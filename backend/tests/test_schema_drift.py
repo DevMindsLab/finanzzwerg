@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
@@ -26,8 +27,11 @@ def _alembic_config() -> Config:
 
 
 def _truncate_everything() -> None:
+    """Empty every table of the harness's list that exists at the current revision."""
     with engine.begin() as conn:
-        conn.execute(text(f"TRUNCATE TABLE {', '.join(TABLES)} RESTART IDENTITY CASCADE"))
+        existing = set(sa.inspect(conn).get_table_names())
+        present = [table for table in TABLES if table in existing]
+        conn.execute(text(f"TRUNCATE TABLE {', '.join(present)} RESTART IDENTITY CASCADE"))
 
 
 def _nullable_user_id_columns(conn) -> set[str]:
@@ -148,3 +152,27 @@ def test_migration_007_stops_when_orphans_have_no_unique_owner(at_revision_006):
         assert conn.execute(text("SELECT user_id FROM transactions")).scalars().all() == [None]
         assert _nullable_user_id_columns(conn) == set(ENTITY_TABLES)
         assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "006"
+
+
+def test_migration_008_round_trip():
+    """Downgrade to 007 removes pause, limits and the idempotency keys; head restores them."""
+    _truncate_everything()
+    command.downgrade(_alembic_config(), "007")
+    try:
+        with engine.connect() as conn:
+            inspector = sa.inspect(conn)
+            token_columns = {column["name"]: column for column in inspector.get_columns("api_tokens")}
+            assert "limits" not in token_columns and "paused_at" not in token_columns
+            assert "idempotency_keys" not in inspector.get_table_names()
+    finally:
+        _truncate_everything()
+        command.upgrade(_alembic_config(), "head")
+
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        token_columns = {column["name"]: column for column in inspector.get_columns("api_tokens")}
+        assert token_columns["limits"]["nullable"] and token_columns["paused_at"]["nullable"]
+        unique = {name for constraint in inspector.get_unique_constraints("idempotency_keys") for name in constraint["column_names"]}
+        assert unique == {"api_token_id", "key"}
+        foreign_keys = {(fk["referred_table"], fk["options"].get("ondelete")) for fk in inspector.get_foreign_keys("idempotency_keys")}
+        assert foreign_keys == {("users", "CASCADE"), ("api_tokens", "CASCADE")}

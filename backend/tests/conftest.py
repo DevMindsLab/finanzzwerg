@@ -56,6 +56,7 @@ TABLES = (
     "budgets",
     "import_jobs",
     "csv_presets",
+    "idempotency_keys",
     "api_tokens",
     "audit_log",
 )
