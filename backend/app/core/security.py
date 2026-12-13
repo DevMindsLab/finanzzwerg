@@ -4,7 +4,7 @@ JWT creation / verification and password hashing.
 
 from datetime import datetime, timedelta, timezone
 
-from jose import JWTError, jwt
+import jwt
 from passlib.context import CryptContext
 
 from app.config import settings
@@ -34,5 +34,7 @@ def decode_access_token(token: str) -> int | None:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
         sub = payload.get("sub")
         return int(sub) if sub is not None else None
-    except (JWTError, ValueError):
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, ValueError):
+        # Both PyJWT errors are PyJWTError subclasses: an expired, forged or
+        # malformed token. ValueError covers a `sub` that is not an integer.
         return None
