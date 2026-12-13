@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import toast from "react-hot-toast";
@@ -276,18 +276,46 @@ export default function ApiTokensPage() {
   // and error live in local state that is reset with the dialog.
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  // Whether the dialog is open, readable from inside the async handler: its
+  // closures would otherwise see the open state from submit time.
+  const createDialogOpenRef = useRef(false);
+  // Request-in-flight flag for the submit guard. Unlike the "creating" state it is
+  // set synchronously, so the guard holds even if a second submit is dispatched
+  // before the component has re-rendered with the disabled buttons.
+  const createInFlightRef = useRef(false);
+
+  const openCreate = () => {
+    // A fresh form never starts with the error of an earlier attempt.
+    setCreateError(null);
+    createDialogOpenRef.current = true;
+    setShowCreate(true);
+  };
+
+  const closeCreate = () => {
+    setShowCreate(false);
+    setCreateError(null);
+    createDialogOpenRef.current = false;
+  };
 
   const handleCreate = async (payload: ApiTokenCreate) => {
+    if (createInFlightRef.current) return;
+    createInFlightRef.current = true;
     setCreating(true);
     setCreateError(null);
     try {
       const data = await createToken(payload);
       qc.invalidateQueries({ queryKey: ["tokens"] });
-      setShowCreate(false);
+      closeCreate();
       setCreated(data);
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      // The dialog may have been closed while the request was running. Its error
+      // would never be seen and would linger until the next open, so it is
+      // reported as a toast instead.
+      if (createDialogOpenRef.current) setCreateError(message);
+      else toast.error(t("apiTokens.create_failed", { message }));
     } finally {
+      createInFlightRef.current = false;
       setCreating(false);
     }
   };
@@ -300,11 +328,6 @@ export default function ApiTokensPage() {
 
   // Drop the secret.
   const closeReveal = () => setCreated(null);
-
-  const closeCreate = () => {
-    setShowCreate(false);
-    setCreateError(null);
-  };
 
   const statusLabels: Record<TokenStatus, string> = {
     active:  t("apiTokens.status_active"),
@@ -327,7 +350,7 @@ export default function ApiTokensPage() {
             {t("apiTokens.subtitle", { count: tokens.length })}
           </p>
         </div>
-        <Button icon={<Plus className="w-4 h-4" />} onClick={() => setShowCreate(true)}>
+        <Button icon={<Plus className="w-4 h-4" />} onClick={openCreate} disabled={creating}>
           {t("apiTokens.new_token")}
         </Button>
       </div>
