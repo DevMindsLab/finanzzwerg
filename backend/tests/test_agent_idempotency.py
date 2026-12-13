@@ -542,6 +542,99 @@ def test_a_user_session_s_create_answers_the_same_409_and_404_and_ignores_the_ke
     assert keys(db) == []
 
 
+# ── A rename decides under the claim too (update_category) ──
+
+TAKEN = "Category 'Büdchen' already exists."
+
+
+def _rename(client, headers: dict, category: dict, name: str = "Büdchen"):
+    return client.patch(f"{CATS}/{category['id']}", headers=headers, json={"name": name})
+
+
+def test_a_replayed_rename_answers_the_stored_200_even_when_the_name_is_another_category_s_now(client, make_user, db):
+    """The rename of a category looks the name up inside its transaction, after the key was claimed — like the
+    creates: a retry with the key of a successful rename reaches the key's decision and answers the first 200 byte for
+    byte, with `Idempotent-Replayed: true` and its own request id. Also when another category carries that name by
+    now (the user renamed the first one away and made a new one with the name): the lookup in front of the
+    transaction met that category first and answered its 409. One audit row; nothing changes."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+    kiosk = create_category(client, jwt, "Kiosk")
+
+    first = _rename(client, with_key(writer.headers), kiosk)
+    assert first.status_code == 200, first.text
+    assert client.patch(f"{CATS}/{kiosk['id']}", headers=auth(jwt), json={"name": "Späti"}).status_code == 200
+    create_category(client, jwt, "Büdchen")  # the name is another category's now
+
+    second = _rename(client, {**with_key(writer.headers), "X-Request-ID": "agent-run-0002"}, kiosk)
+
+    assert second.status_code == 200, second.text
+    assert second.content == first.content
+    assert REPLAYED not in first.headers and second.headers[REPLAYED] == "true"
+    assert second.headers["X-Request-ID"] == "agent-run-0002"
+    names = [row["name"] for row in client.get(f"{CATS}/", headers=auth(jwt)).json() if row["name"] in ("Kiosk", "Späti", "Büdchen")]
+    assert names.count("Büdchen") == 1 and names.count("Späti") == 1, names  # the user's new one; the renamed one, not back
+    assert actions(db, writer.token.id) == ["category.update"]
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (200, first.json())
+
+
+def test_the_rename_s_name_is_looked_up_under_the_lock_after_the_claim(client, make_user, db):
+    """Request A's rename to a name is held inside its transaction, after its count; B — the same token, another
+    category, the same name, another key — arrives and waits for the token's row lock. A commits; B takes the lock and
+    looks the name up there, under the lock: it finds A's row and answers 409, rolling its own key row back. (With the
+    lookup in front of the transaction B saw no such name, waited for A, and then broke on the database's unique
+    constraint: a 500.) One 200, one 409; one audit row."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+    kiosk = create_category(client, jwt, "Kiosk")
+    spaeti = create_category(client, jwt, "Späti")
+
+    with a_held_after_its_count() as rendezvous:
+        a_thread, a = request_in_thread(lambda: _rename(client, with_key(writer.headers), kiosk))
+        assert rendezvous.a_counted.wait(TIMEOUT), "request A never reached its count"
+        b_thread, b = request_in_thread(lambda: _rename(client, with_key(writer.headers, f"{KEY}-b"), spaeti))
+        try:
+            assert rendezvous.b_arrived.wait(TIMEOUT), "request B never reached the token's row lock"
+        finally:
+            rendezvous.release_a.set()
+        b_thread.join(TIMEOUT)
+        a_thread.join(TIMEOUT)
+        assert not a_thread.is_alive() and not b_thread.is_alive(), "a request did not finish"
+
+    assert a["response"].status_code == 200, a["response"].text
+    refused = b["response"]
+    assert refused.status_code == 409, refused.text
+    assert refused.json() == {"detail": TAKEN}
+    assert REPLAYED not in refused.headers
+    names = sorted(row["name"] for row in client.get(f"{CATS}/", headers=auth(jwt)).json() if row["name"] in ("Kiosk", "Späti", "Büdchen"))
+    assert names == ["Büdchen", "Späti"], names
+    assert actions(db, writer.token.id) == ["category.update"]
+    assert [row.key for row in keys(db, writer.token.id)] == [KEY]  # B's key row went back with its 409
+
+
+def test_a_user_session_s_rename_answers_the_same_409_and_404_and_ignores_the_key(client, make_user, db):
+    """The user's path is unchanged: the name is looked up in front of the transaction, another category's name
+    answers 409, the category's own name is accepted (nothing of it is another's), a missing category 404, and the
+    key is ignored entirely."""
+    _, jwt = make_user()
+    kiosk = create_category(client, jwt, "Kiosk")
+    create_category(client, jwt, "Späti")
+    headers = {**auth(jwt), HEADER: KEY}
+
+    refused = client.patch(f"{CATS}/{kiosk['id']}", headers=headers, json={"name": "Späti"})
+    again = client.patch(f"{CATS}/{kiosk['id']}", headers=headers, json={"name": "Späti"})
+    own = client.patch(f"{CATS}/{kiosk['id']}", headers=headers, json={"name": "Kiosk"})
+    missing = client.patch(f"{CATS}/999999", headers=headers, json={"name": "Elsewhere"})
+
+    assert (refused.status_code, again.status_code) == (409, 409), again.text
+    assert refused.json() == {"detail": "Category 'Späti' already exists."}
+    assert REPLAYED not in again.headers
+    assert own.status_code == 200, own.text
+    assert missing.status_code == 404 and missing.json() == {"detail": "Category not found."}
+    assert keys(db) == []
+
+
 @pytest.mark.parametrize("which", ["missing", "another-user-s"])
 def test_an_agent_s_budget_for_a_category_it_may_not_use_answers_404_and_leaves_no_key_row(client, make_user, db, which):
     """The ownership check of a budget's category moved inside the transaction for an agent too (it stays in front of it

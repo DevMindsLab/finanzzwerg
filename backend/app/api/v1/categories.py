@@ -38,17 +38,20 @@ def _deletable_category(db: Session, category_id: int, user_id: int) -> Category
     return cat
 
 
-def _refuse_taken_name(db: Session, name: str, user_id: int) -> None:
-    """Another of the user's categories carries the name already: 409.
+def _refuse_taken_name(db: Session, name: str, user_id: int, *, own_id: int | None = None) -> None:
+    """Another of the user's categories carries the name already: 409. `own_id` is the category that is being
+    renamed: its own name is no other's.
 
     A user's request asks in front of its write. An agent's asks inside its transaction
     (agent_writes), right after the Idempotency-Key was claimed, so that the row it gets is
     the one committed when the write is serialized, and a retry with the key of a successful
-    create reaches the key's decision — the stored 201 — before this lookup. The 409 raised
-    inside the transaction rolls the claimed key row back: nothing was written, and the same
-    key can be used again.
+    create or rename reaches the key's decision — the stored 201 or 200 — before this lookup.
+    The 409 raised inside the transaction rolls the claimed key row back: nothing was written,
+    and the same key can be used again. Two renames to one name are decided one after the other
+    there too: the second finds the first's row, not the database's unique constraint.
     """
-    if category_service.get_by_name(db, name, user_id):
+    existing = category_service.get_by_name(db, name, user_id)
+    if existing is not None and existing.id != own_id:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Category '{name}' already exists.")
 
 
@@ -122,17 +125,17 @@ def update_category(
     db: Session = DB,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    if data.name:
-        existing = category_service.get_by_name(db, data.name, ctx.user.id)
-        if existing and existing.id != category_id:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Category '{data.name}' already exists.",
-            )
     if ctx.actor == "user":
+        if data.name:
+            _refuse_taken_name(db, data.name, ctx.user.id, own_id=category_id)
         cat = category_service.update(db, category_id, data, ctx.user.id)
     else:
         with agent_transaction(db, ctx) as session:
+            # Under the lock, after the Idempotency-Key was claimed (agent_writes): a replay of this rename answers the
+            # stored 200 before it gets here, and the 409 raised here rolls the claimed key row back, so the key can
+            # be retried. The name comes before the row, as on the user's path: 409, then 404.
+            if data.name:
+                _refuse_taken_name(session, data.name, ctx.user.id, own_id=category_id)
             cat = category_service.get_by_id(session, category_id, ctx.user.id)
             if cat is not None:
                 check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
