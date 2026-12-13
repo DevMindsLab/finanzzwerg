@@ -74,12 +74,14 @@ class ImportService:
             # Deduplicate
             new_txns: list[TransactionCreate] = []
             duplicates = 0
+            hashes_in_file: set[str] = set()
 
             for parsed in result.transactions:
-                if transaction_service.exists_by_hash(db, parsed.hash, user_id):
+                if parsed.hash in hashes_in_file or transaction_service.exists_by_hash(db, parsed.hash, user_id):
                     duplicates += 1
                     continue
 
+                hashes_in_file.add(parsed.hash)
                 new_txns.append(
                     TransactionCreate(
                         user_id=user_id,

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, BackgroundTasks, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import DB, CurrentUser
@@ -8,6 +8,10 @@ from app.schemas.import_job import CSVProfile, ImportJobResponse
 from app.services.import_service import import_service
 
 router = APIRouter()
+
+_READ_CHUNK_SIZE = 1024 * 1024
+# Content-Length covers the whole multipart request, boundaries and part headers included.
+ENVELOPE_ALLOWANCE = 64 * 1024
 
 
 @router.get("/", response_model=list[ImportJobResponse])
@@ -30,6 +34,7 @@ def get_import_job(job_id: int, db: Session = DB, current_user: User = CurrentUs
 
 @router.post("/upload", response_model=ImportJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def upload_csv(
+    request: Request,
     file: UploadFile,
     background_tasks: BackgroundTasks,
     delimiter: str = ",",
@@ -54,14 +59,28 @@ async def upload_csv(
             detail="Only .csv files are accepted.",
         )
 
-    content = await file.read()
-
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    if len(content) > max_bytes:
+    try:
+        declared_length = int(request.headers.get("content-length", ""))
+    except ValueError:
+        declared_length = 0
+    if declared_length > max_bytes + ENVELOPE_ALLOWANCE:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"File exceeds the {settings.MAX_UPLOAD_SIZE_MB} MB limit.",
         )
+
+    chunks: list[bytes] = []
+    received = 0
+    while chunk := await file.read(_READ_CHUNK_SIZE):
+        received += len(chunk)
+        if received > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File exceeds the {settings.MAX_UPLOAD_SIZE_MB} MB limit.",
+            )
+        chunks.append(chunk)
+    content = b"".join(chunks)
 
     profile = CSVProfile(
         delimiter=delimiter,

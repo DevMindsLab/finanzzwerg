@@ -38,7 +38,7 @@ class TransactionCategorize(BaseModel):
 
 
 class BulkCategorize(BaseModel):
-    transaction_ids: list[int] = Field(..., min_length=1)
+    transaction_ids: list[int] = Field(..., min_length=1, max_length=1000)
     category_id: int
 
 
