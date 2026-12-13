@@ -12,6 +12,8 @@ from app.services.regex_guard import ensure_compilable
 # "inbox" only touches uncategorized transactions, "all" re-applies to every transaction
 # except ignored ones.
 ApplyMode = Literal["inbox", "all"]
+# What the Integer column holds (models/rule.py): more is a 422, not a DataError (a 500).
+PRIORITY_MAX = 2_147_483_647
 
 
 def validate_regex_pattern(pattern: str, match_type: MatchType) -> None:
@@ -31,7 +33,7 @@ class RuleBase(BaseModel):
     match_type: MatchType = MatchType.SUBSTRING
     category_id: int
     is_active: bool = True
-    priority: int = Field(default=0, ge=0)
+    priority: int = Field(default=0, ge=0, le=PRIORITY_MAX)
 
 
 class RuleCreate(RuleBase):
@@ -47,7 +49,7 @@ class RuleUpdate(BaseModel):
     match_type: MatchType | None = None
     category_id: int | None = None
     is_active: bool | None = None
-    priority: int | None = Field(default=None, ge=0)
+    priority: int | None = Field(default=None, ge=0, le=PRIORITY_MAX)
 
     # Nulls are rejected here; the regex check runs in the rule service against
     # the combination that is about to be stored (also when only one of pattern

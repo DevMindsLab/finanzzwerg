@@ -105,6 +105,7 @@ All answer 403 `Not allowed with an agent token.`
 - **Amounts** are decimal strings with two places, `"-12.50"`. Expenses are negative, income positive. Parse them as decimals, never as floats.
 - **Dates** are `YYYY-MM-DD`, also in `date_from` and `date_to`. **Timestamps** are ISO 8601 with a timezone (`2026-12-13T05:05:00.123456Z` for UTC).
 - **`id`** fields are integers.
+- **What a column holds bounds the input, and the bound is a 422**: a category's `name` (100 characters) and `icon` (50), a rule's `name` and `pattern` (200) and `priority` (integer 0..2147483647), a preset's or token's `name` (100), a transaction's `description` (500), and every amount (a budget's like a transaction's: below 10000000000, section 7). A `category_id` that is no id of yours answers 404 `Category not found.`, whatever its size.
 - **Transaction listings** (`/api/v1/transactions/` and `/api/v1/transactions/inbox`) return `{"items", "total", "page", "page_size", "pages"}`; `page_size` is at most 200, `pages` is 1 when there is nothing.
 - Every other listing is a **bare JSON array without paging**: categories, rules, imports, presets, budgets, tokens and audit entries (the audit log pages with `before_id`, section 10). Their order: rules by `priority` descending, then `created_at` ascending; imports, tokens and audit entries newest first; categories and presets by name, budgets by category name.
 - **Status enum** of a transaction (`backend/app/models/transaction.py`):
@@ -119,7 +120,7 @@ All answer 403 `Not allowed with an agent token.`
 
 ## 5. Rules
 
-A rule has `name` and `pattern` (1..200 characters each — the pattern limit of 200 applies to every match type, 422 above), `match_type`, `category_id`, `is_active` (default `true`) and `priority` (integer ≥ 0, default 0). Endpoints: `GET /api/v1/rules/` (`?active_only=true`), `POST /api/v1/rules/`, `GET /api/v1/rules/{rule_id}`, `PATCH /api/v1/rules/{rule_id}`, `DELETE /api/v1/rules/{rule_id}`, `POST /api/v1/rules/apply`.
+A rule has `name` and `pattern` (1..200 characters each — the pattern limit of 200 applies to every match type, 422 above), `match_type`, `category_id`, `is_active` (default `true`) and `priority` (integer 0..2147483647, default 0). Endpoints: `GET /api/v1/rules/` (`?active_only=true`), `POST /api/v1/rules/`, `GET /api/v1/rules/{rule_id}`, `PATCH /api/v1/rules/{rule_id}`, `DELETE /api/v1/rules/{rule_id}`, `POST /api/v1/rules/apply`.
 
 | `match_type` | Matches a transaction when its `description` … |
 |---|---|
@@ -222,7 +223,7 @@ The endpoints are the same for both actors and answer the same. What differs for
 | `duplicate_rows` | skipped as duplicates (in the file or already in the database) |
 | `error_message` | see below; also set on `completed` jobs |
 
-**Duplicates:** a row is skipped when its hash (section 7) occurs earlier in the file or already exists among the user's transactions — from an earlier import or a manual entry with the same date, two-decimal amount and description. The hash is over the amount as the parser normalised it, decimal places kept: `12.5` and `12.50` differ.
+**Duplicates:** a description longer than 500 characters is cut to that length before the hash is computed, and the row imports with the shorter text. A row is skipped when its hash (section 7) occurs earlier in the file or already exists among the user's transactions — from an earlier import or a manual entry with the same date, two-decimal amount and description. The hash is over the amount as the parser normalised it, decimal places kept: `12.5` and `12.50` differ.
 
 **Errors live in `error_message` of the job**, not in the upload response. Rows that fail to parse, whose amount the column cannot hold (`Row N: Amount must be below 9999999999.99.`), or that the transaction schema refuses for another reason such as more than two decimal places (`Row N: Decimal input should have no more than 2 decimal places`), are skipped and reported: if at least one row was imported or skipped, the job completes with `N row(s) skipped: <first 3 errors>`; if no row parsed at all, `status` is `failed` with the first 5 errors joined by `; `. A file in which every row is refused for its amount therefore completes with zero processed rows and the reasons in `error_message`. The job stores the file's name without any path, cut to 255 characters. An unexpected exception gives `failed` with the exception text. All are cut at 1000 characters. The active rules run over the new rows (`inbox` semantics). `DELETE /api/v1/imports/` removes the job history; the transactions stay.
 
