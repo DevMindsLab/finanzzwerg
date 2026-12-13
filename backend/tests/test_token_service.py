@@ -72,7 +72,9 @@ def test_migration_006_matches_the_models():
             ("api_tokens", ("user_id",), "users", ("id",), "CASCADE"),
             ("audit_log", ("user_id",), "users", ("id",), "CASCADE"),
             ("audit_log", ("api_token_id",), "api_tokens", ("id",), "SET NULL"),
-        }
+            # added by migration 009: the entry that undid this one
+            ("audit_log", ("undone_by_entry_id",), "audit_log", ("id",), "SET NULL"),
+            }
 
     assert NEW_TABLES <= set(Base.metadata.tables)
     assert [diff for diff in diffs if _table_names(diff) & NEW_TABLES] == []
