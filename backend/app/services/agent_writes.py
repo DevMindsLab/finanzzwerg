@@ -14,6 +14,11 @@ lock, so that limits and before-states judge the row as it is committed when
 the write is serialized. The lock order — token row first, data rows after —
 is also that of an account deletion (`auth_service.delete_account`), so the
 two cannot wait for each other.
+
+The `Idempotency-Key` of a write is claimed right after the lock, in the same
+transaction (`idempotency_service.claim`): two requests with one key wait for
+each other on the lock, the key row is written with the change, and a replay
+or a refusal ends the transaction like any exception — nothing is left behind.
 """
 from __future__ import annotations
 
@@ -29,6 +34,7 @@ from sqlalchemy.orm import Session
 
 from app.models.api_token import ApiToken
 from app.services.audit_service import audit_service
+from app.services.idempotency_service import idempotency_service
 from app.services.token_service import has_valid_scopes
 
 if TYPE_CHECKING:
@@ -106,10 +112,12 @@ class FlushOnlySession:
 
 @contextmanager
 def agent_transaction(db: Session, ctx: AuthContext) -> Iterator[FlushOnlySession]:
-    """The transaction of one agent write: the token's row locked first, then the flush-only view of `db`,
-    committed once after the audit rows, rolled back on any exception (which releases the lock too)."""
+    """The transaction of one agent write: the token's row locked first, the Idempotency-Key (if any) claimed right
+    after it, then the flush-only view of `db`, committed once after the audit rows, rolled back on any exception
+    (which releases the lock too)."""
     try:
         lock_token(db, ctx)
+        idempotency_service.claim(db, ctx)
         yield FlushOnlySession(db)
         db.commit()
     except BaseException:

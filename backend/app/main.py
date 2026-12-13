@@ -1,22 +1,95 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.body_limit import BodySizeLimitMiddleware
 from app.api.errors import RequestIdMiddleware, validation_error_response
-from app.api.scopes import scope_guard
+from app.api.scopes import READ_METHODS, scope_guard
 from app.api.v1 import analytics, audit, auth, budgets, categories, dashboard, imports, presets, rules, tokens, transactions
 from app.config import settings
 from app.schemas.meta import HealthResponse
+from app.services.idempotency_service import (
+    HEADER,
+    REPLAYED_HEADER,
+    IdempotentReplay,
+    request_hash,
+)
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+
+async def replayed_answer(request: Request, exc: IdempotentReplay) -> Response:
+    """The stored answer of an earlier request with the same key and the same request, marked as replayed.
+
+    Registered for `IdempotentReplay`, which the write's transaction raised instead of writing again: it is
+    not an error, so it does not go through the ApiError handler. The stored status and JSON come back with
+    `Idempotent-Replayed: true`; an answer that had no body (a 204) comes back without one. The request id
+    is this request's own, added by the request id middleware like for any response.
+    """
+    headers = {REPLAYED_HEADER: "true"}
+    if exc.body is None:
+        return Response(status_code=exc.status_code, headers=headers)
+    return JSONResponse(status_code=exc.status_code, content=exc.body, headers=headers)
+
+
+class IdempotencyMiddleware:
+    """The `Idempotency-Key` of an agent's write (idempotency_service): the hash of the request before the app runs.
+
+    Pure ASGI. A write that carries the header has its body read here as a whole and hashed (method, path
+    with query string, body; a multipart body with its boundary replaced); the key and the hash are left on
+    `request.state` for `get_auth_context`, which judges the key for an agent and ignores it for a user
+    session. Everything else — no header, a read — passes through untouched, and the app then reads the body
+    from the buffer instead of the server. The body limit wraps this middleware: the bytes it reads here are
+    counted there, and a body over the limit is refused as before.
+
+    Innermost own middleware: its exceptions (422 of the key, 409 in progress) unwind to the error middleware,
+    and the replay answer of the exception handler passes back through it.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        key = request.headers.get(HEADER)
+        if key is None or scope["method"] in READ_METHODS:
+            await self.app(scope, receive, send)
+            return
+
+        messages: list[Message] = []
+        while True:
+            message = await receive()
+            messages.append(message)
+            if message["type"] == "http.disconnect" or not message.get("more_body", False):
+                break
+        request.state.idempotency_key = key
+        request.state.idempotency_hash = request_hash(
+            scope["method"],
+            scope["path"],
+            scope["query_string"],
+            b"".join(message.get("body", b"") for message in messages if message["type"] == "http.request"),
+        )
+        buffered = list(messages)
+
+        async def buffered_receive() -> Message:
+            """The body as it arrived, once; from then on whatever the server says (a disconnect)."""
+            if buffered:
+                return buffered.pop(0)
+            return await receive()
+
+        await self.app(scope, buffered_receive, send)
 
 
 @asynccontextmanager
@@ -40,7 +113,13 @@ app = FastAPI(
 # express (inf, nan) become text instead of crashing the 422 into a 500.
 app.add_exception_handler(RequestValidationError, validation_error_response)
 
-# ── Request body size (innermost own middleware, so its 413 keeps the other headers) ──
+# A replayed write answers the stored result of its first run: not an error, so not the ApiError handler.
+app.add_exception_handler(IdempotentReplay, replayed_answer)
+
+# ── Idempotency-Key of an agent's write (innermost own middleware: it reads the body through the body limit) ──
+app.add_middleware(IdempotencyMiddleware)
+
+# ── Request body size (around the idempotency middleware, so the body it buffers is counted; its 413 keeps the other headers) ──
 app.add_middleware(BodySizeLimitMiddleware)
 
 # ── Request ids and error bodies (inside CORS, so error responses keep the CORS headers) ──
