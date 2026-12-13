@@ -4,7 +4,8 @@ from sqlalchemy.orm import Session
 from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context, require_owned_category
 from app.models.user import User
 from app.schemas.rule import ApplyMode, RuleApplyResult, RuleCreate, RuleResponse, RuleUpdate
-from app.services.agent_writes import RuleApplyAudit, agent_transaction, audit_rows, capture_rule
+from app.services.agent_writes import RuleApplyAudit, agent_token, agent_transaction, audit_rows, capture_rule
+from app.services.limits_service import check_daily_writes, check_delete
 from app.services.rule_service import rule_service
 
 router = APIRouter()
@@ -60,6 +61,8 @@ def create_rule(
             raise _unusable_pattern(exc)
         applied = RuleApplyAudit()
         _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
+        # How far the apply reaches is known only now; still inside the transaction, before the commit.
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1 + len(applied.changes))
         audit_rows(session, ctx, request, "rule.create", "rule", [(rule.id, None, capture_rule(rule))])
         audit_rows(session, ctx, request, "transaction.categorize", "transaction", applied.rows())
     return rule
@@ -108,6 +111,7 @@ def update_rule(
             raise _unusable_pattern(exc)
         applied = RuleApplyAudit()
         _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1 + len(applied.changes))
         audit_rows(session, ctx, request, "rule.update", "rule", [(rule_id, before, capture_rule(rule))])
         audit_rows(session, ctx, request, "transaction.categorize", "transaction", applied.rows())
     return rule
@@ -124,6 +128,9 @@ def delete_rule(rule_id: int, request: Request, db: Session = DB, ctx: AuthConte
         deleted = rule_service.delete(db, rule_id, ctx.user.id)
     else:
         with agent_transaction(db) as session:
+            token = agent_token(session, ctx)
+            check_delete(token)
+            check_daily_writes(session, ctx.token_id, token, 1)
             rule = rule_service.get_by_id(session, rule_id, ctx.user.id)
             deleted = rule is not None
             if deleted:
@@ -151,5 +158,6 @@ def apply_rules(
     with agent_transaction(db) as session:
         applied = RuleApplyAudit()
         count = _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), len(applied.changes))
         audit_rows(session, ctx, request, "transaction.categorize", "transaction", applied.rows())
     return {"categorized": count}

@@ -4,7 +4,8 @@ from sqlalchemy.orm import Session
 from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
 from app.models.user import User
 from app.schemas.import_job import CSVPresetCreate, CSVPresetResponse, CSVPresetUpdate
-from app.services.agent_writes import agent_transaction, audit_rows, capture_preset
+from app.services.agent_writes import agent_token, agent_transaction, audit_rows, capture_preset
+from app.services.limits_service import check_daily_writes, check_delete
 from app.services.preset_service import preset_service
 
 router = APIRouter()
@@ -36,6 +37,7 @@ def create_preset(
     if ctx.actor == "user":
         return preset_service.create(db, data, ctx.user.id)
     with agent_transaction(db) as session:
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         preset = preset_service.create(session, data, ctx.user.id)
         audit_rows(session, ctx, request, "preset.create", "preset", [(preset.id, None, capture_preset(preset))])
     return preset
@@ -67,6 +69,7 @@ def update_preset(
     if ctx.actor == "user":
         return preset_service.update(db, preset, data)
     with agent_transaction(db) as session:
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         before = capture_preset(preset)
         updated = preset_service.update(session, preset, data)
         audit_rows(session, ctx, request, "preset.update", "preset", [(preset_id, before, capture_preset(updated))])
@@ -110,6 +113,9 @@ def delete_preset(preset_id: int, request: Request, db: Session = DB, ctx: AuthC
         preset_service.delete(db, preset)
         return
     with agent_transaction(db) as session:
+        token = agent_token(session, ctx)
+        check_delete(token)
+        check_daily_writes(session, ctx.token_id, token, 1)
         before = capture_preset(preset)
         preset_service.delete(session, preset)
         audit_rows(session, ctx, request, "preset.delete", "preset", [(preset_id, before, None)])

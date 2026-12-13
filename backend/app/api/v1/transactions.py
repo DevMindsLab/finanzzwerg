@@ -26,7 +26,8 @@ from app.schemas.transaction import (
     TransactionResponseWithRaw,
     TransactionUpdate,
 )
-from app.services.agent_writes import agent_transaction, audit_rows, capture_rule, capture_transaction
+from app.services.agent_writes import agent_token, agent_transaction, audit_rows, capture_rule, capture_transaction
+from app.services.limits_service import check_bulk, check_daily_writes, check_delete
 from app.services.rule_service import rule_service
 from app.services.transaction_service import transaction_service
 
@@ -131,6 +132,7 @@ def create_transaction(
         return transaction_service.create_manual(db, data, ctx.user.id)
     # Agents: the transaction and its audit entry are one transaction (agent_writes).
     with agent_transaction(db) as session:
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         txn = transaction_service.create_manual(session, data, ctx.user.id)
         audit_rows(session, ctx, request, "transaction.create", "transaction", [(txn.id, None, capture_transaction(txn))])
     return txn
@@ -279,6 +281,7 @@ def update_transaction(
         txn = transaction_service.update(db, txn_id, data, ctx.user.id)
     else:
         with agent_transaction(db) as session:
+            check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
             if txn is not None:
                 before = capture_transaction(txn)
@@ -338,6 +341,7 @@ def categorize_transaction(
             rule_service.create(db, rule_create, ctx.user.id)
         return txn
     with agent_transaction(db) as session:
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1 + (rule_create is not None))
         txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
         if not txn:
             raise HTTPException(status_code=404, detail="Transaction not found.")
@@ -368,7 +372,11 @@ def bulk_categorize(
     with agent_transaction(db) as session:
         # The bulk UPDATE bypasses the identity map, so the rows are read before
         # and (expired, fresh) after it for the audit entries.
-        before = [(t.id, capture_transaction(t)) for t in transaction_service.get_by_ids(session, data.transaction_ids, ctx.user.id)]
+        token = agent_token(session, ctx)
+        check_bulk(token, len(data.transaction_ids))
+        owned = transaction_service.get_by_ids(session, data.transaction_ids, ctx.user.id)
+        check_daily_writes(session, ctx.token_id, token, len(owned))
+        before = [(t.id, capture_transaction(t)) for t in owned]
         updated = transaction_service.bulk_categorize(session, data, ctx.user.id)
         session.expire_all()
         after = {t.id: capture_transaction(t) for t in transaction_service.get_by_ids(session, data.transaction_ids, ctx.user.id)}
@@ -387,6 +395,9 @@ def delete_transaction(txn_id: int, request: Request, db: Session = DB, ctx: Aut
         deleted = transaction_service.delete(db, txn_id, ctx.user.id)
     else:
         with agent_transaction(db) as session:
+            token = agent_token(session, ctx)
+            check_delete(token)
+            check_daily_writes(session, ctx.token_id, token, 1)
             txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
             deleted = txn is not None
             if deleted:

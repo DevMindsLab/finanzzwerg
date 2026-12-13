@@ -305,17 +305,17 @@ def test_budget_create_update_delete_are_audited(client, make_user, db):
     writer = agent(db, email, limits={"allow_delete": True})
     food = create_category(client, jwt, "Food")
 
-    created = client.post(f"{API}/budgets/", headers=writer.headers, json={"category_id": food["id"], "amount": "1000.00"})
+    created = client.post(f"{API}/budgets/", headers=writer.headers, json={"category_id": food["id"], "amount": "200.00"})
     assert created.status_code == 201, created.text
     budget_id = created.json()["id"]
-    assert client.put(f"{API}/budgets/{budget_id}", headers=writer.headers, json={"amount": "1000.5"}).status_code == 200
+    assert client.put(f"{API}/budgets/{budget_id}", headers=writer.headers, json={"amount": "240.00"}).status_code == 200
     assert client.delete(f"{API}/budgets/{budget_id}", headers=writer.headers).status_code == 204
 
     first, second, third = entries(db, writer.token.id)
     assert [r.action for r in (first, second, third)] == ["budget.create", "budget.update", "budget.delete"]
     assert [r.resource_id for r in (first, second, third)] == [str(budget_id)] * 3
-    assert (first.before, first.after) == (None, {"amount": "1000.00", "category_id": food["id"]})
-    assert (second.before, second.after) == ({"amount": "1000.00", "category_id": food["id"]}, {"amount": "1000.50", "category_id": food["id"]})
+    assert (first.before, first.after) == (None, {"amount": "200.00", "category_id": food["id"]})
+    assert (second.before, second.after) == ({"amount": "200.00", "category_id": food["id"]}, {"amount": "240.00", "category_id": food["id"]})
     assert (third.before, third.after) == (second.after, None)
 
 
@@ -455,9 +455,9 @@ def test_every_write_endpoint_of_an_agent_leaves_its_audit_action(client, make_u
     assert client.delete(f"{API}/rules/{rule.json()['id']}", headers=writer.headers).status_code == 204
     other = client.post(f"{API}/categories/", headers=writer.headers, json={"name": "Spare"}).json()
     assert client.patch(f"{API}/categories/{other['id']}", headers=writer.headers, json={"color": "#00ff00"}).status_code == 200
-    budget = client.post(f"{API}/budgets/", headers=writer.headers, json={"category_id": other["id"], "amount": "1000.00"})
+    budget = client.post(f"{API}/budgets/", headers=writer.headers, json={"category_id": other["id"], "amount": "200.00"})
     assert budget.status_code == 201, budget.text
-    assert client.put(f"{API}/budgets/{budget.json()['id']}", headers=writer.headers, json={"amount": "1100.00"}).status_code == 200
+    assert client.put(f"{API}/budgets/{budget.json()['id']}", headers=writer.headers, json={"amount": "240.00"}).status_code == 200
     assert client.delete(f"{API}/budgets/{budget.json()['id']}", headers=writer.headers).status_code == 204
     preset = client.post(f"{API}/presets/", headers=writer.headers, json={"name": "bank", "profile": {"delimiter": ";"}})
     assert preset.status_code == 201, preset.text

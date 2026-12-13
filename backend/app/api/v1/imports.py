@@ -7,7 +7,8 @@ from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
 from app.config import settings
 from app.models.user import User
 from app.schemas.import_job import CSVProfile, ImportJobResponse
-from app.services.agent_writes import agent_transaction, audit_rows
+from app.services.agent_writes import agent_token, agent_transaction, audit_rows
+from app.services.limits_service import check_daily_writes
 from app.services.import_service import import_service
 
 router = APIRouter()
@@ -125,6 +126,7 @@ async def upload_csv(
     else:
         # Only the start is the agent's write; the job itself runs later, on its own.
         with agent_transaction(db) as session:
+            check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             job = import_service.create_job(session, file_name, profile, ctx.user.id)
             audit_rows(session, ctx, request, "import.start", "import_job", [(job.id, None, {"filename": file_name})])
     background_tasks.add_task(_run_import, job.id, content)

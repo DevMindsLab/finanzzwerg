@@ -4,7 +4,8 @@ from sqlalchemy.orm import Session
 from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
 from app.models.user import User
 from app.schemas.category import CategoryCreate, CategoryResponse, CategoryUpdate
-from app.services.agent_writes import agent_transaction, audit_rows, capture_category, capture_rule, capture_transaction
+from app.services.agent_writes import agent_token, agent_transaction, audit_rows, capture_category, capture_rule, capture_transaction
+from app.services.limits_service import check_daily_writes, check_delete
 from app.services.category_service import category_service
 from app.services.rule_service import rule_service
 from app.services.transaction_service import transaction_service
@@ -49,6 +50,7 @@ def create_category(
     if ctx.actor == "user":
         return category_service.create(db, data, ctx.user.id)
     with agent_transaction(db) as session:
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         cat = category_service.create(session, data, ctx.user.id)
         audit_rows(session, ctx, request, "category.create", "category", [(cat.id, None, capture_category(cat))])
     return cat
@@ -93,6 +95,7 @@ def update_category(
         cat = category_service.update(db, category_id, data, ctx.user.id)
     else:
         with agent_transaction(db) as session:
+            check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             cat = category_service.get_by_id(session, category_id, ctx.user.id)
             if cat is not None:
                 before = capture_category(cat)
@@ -125,9 +128,12 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
     # the inbox and its rules are removed by the database. Each of those rows
     # gets its own entry, next to the category's.
     with agent_transaction(db) as session:
+        token = agent_token(session, ctx)
+        check_delete(token)
         before = capture_category(cat)
         unlinked = [(t.id, capture_transaction(t)) for t in category_service.get_transactions(session, category_id, ctx.user.id)]
         removed = [(r.id, capture_rule(r)) for r in rule_service.get_by_category(session, category_id, ctx.user.id)]
+        check_daily_writes(session, ctx.token_id, token, 1 + len(unlinked) + len(removed))
         category_service.delete(session, category_id, ctx.user.id)
         # The service's bulk UPDATE bypasses the identity map: expire and read the rows fresh.
         session.expire_all()

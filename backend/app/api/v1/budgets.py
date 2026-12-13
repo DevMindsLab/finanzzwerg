@@ -6,7 +6,8 @@ from sqlalchemy.orm import Session
 from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context, require_owned_category
 from app.models.user import User
 from app.schemas.budget import BudgetCreate, BudgetResponse, BudgetUpdate
-from app.services.agent_writes import agent_transaction, audit_rows, capture_budget
+from app.services.agent_writes import agent_token, agent_transaction, audit_rows, capture_budget
+from app.services.limits_service import check_budget_change, check_daily_writes, check_delete
 from app.services.budget_service import budget_service
 
 router = APIRouter()
@@ -53,6 +54,8 @@ def create_budget(
         budget = budget_service.create(db, data, ctx.user.id)
     else:
         with agent_transaction(db) as session:
+            check_budget_change(agent_token(session, ctx), None, data.amount)
+            check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             budget = budget_service.create(session, data, ctx.user.id)
             audit_rows(session, ctx, request, "budget.create", "budget", [(budget.id, None, capture_budget(budget))])
     today = date.today()
@@ -77,6 +80,8 @@ def update_budget(
         updated = budget_service.update(db, budget, data)
     else:
         with agent_transaction(db) as session:
+            check_budget_change(agent_token(session, ctx), budget.amount, data.amount)
+            check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             before = capture_budget(budget)
             updated = budget_service.update(session, budget, data)
             audit_rows(session, ctx, request, "budget.update", "budget", [(budget_id, before, capture_budget(updated))])
@@ -98,6 +103,9 @@ def delete_budget(budget_id: int, request: Request, db: Session = DB, ctx: AuthC
         budget_service.delete(db, budget)
         return
     with agent_transaction(db) as session:
+        token = agent_token(session, ctx)
+        check_delete(token)
+        check_daily_writes(session, ctx.token_id, token, 1)
         before = capture_budget(budget)
         budget_service.delete(session, budget)
         audit_rows(session, ctx, request, "budget.delete", "budget", [(budget_id, before, None)])
