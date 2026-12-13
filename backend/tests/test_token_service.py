@@ -6,10 +6,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import inspect
+from sqlalchemy import event, inspect
+from sqlalchemy.exc import OperationalError
 
 from app.database import Base, SessionLocal, engine
-from app.models import ApiToken
+from app.models import ApiToken, User
 from app.schemas.auth import UserRegister
 from app.services.auth_service import auth_service
 from app.services.token_service import PREFIX, normalize_scopes, token_service
@@ -117,6 +118,52 @@ def test_last_used_at_is_refreshed_at_most_once_a_minute(db, user):
     db.commit()
     assert token_service.verify(db, secret).last_used_at > first
 
+@pytest.fixture
+def before_throttle_write():
+    """Queue a hook that runs right before the throttle UPDATE reaches the database.
+
+    That is the moment after the token lookup, so a hook can do what a concurrent
+    request would do meanwhile. Cursor-level on purpose: it fires however the
+    session emits the write.
+    """
+    hooks = []
+
+    def intercept(conn, cursor, statement, parameters, context, executemany):
+        if hooks and statement.lstrip().upper().startswith("UPDATE API_TOKENS"):
+            hooks.pop(0)()
+
+    event.listen(engine, "before_cursor_execute", intercept)
+    yield hooks.append
+    event.remove(engine, "before_cursor_execute", intercept)
+
+def test_verify_survives_a_vanished_owner(db, user, before_throttle_write):
+    """The owner deletes the account between the lookup and the throttle write; the row is gone by then."""
+    _, secret = token_service.create(db, user.id, "cli", ["read"], None)
+
+    def owner_leaves():
+        with SessionLocal() as other:  # the DELETE /auth/me request runs on its own connection
+            auth_service.delete_account(other, other.get_one(User, user.id), PASSWORD)
+
+    before_throttle_write(owner_leaves)
+
+    assert token_service.verify(db, secret) is None
+    assert db.query(ApiToken).count() == 0
+
+def test_verify_survives_a_failed_throttle_write(db, user, before_throttle_write):
+    """The throttle write is best-effort: when it fails the token stays valid and `last_used_at` untouched."""
+    token, secret = token_service.create(db, user.id, "cli", ["read"], None)
+
+    def connection_drops():
+        raise OperationalError("UPDATE api_tokens ...", {}, RuntimeError("server closed the connection unexpectedly"))
+
+    before_throttle_write(connection_drops)
+
+    verified = token_service.verify(db, secret)
+
+    assert verified is not None
+    assert verified.id == token.id
+    assert db.query(ApiToken.last_used_at).scalar() is None
+
 
 def test_normalize_scopes_rejects_unknown_and_missing_read():
     assert normalize_scopes(["write:rules", "read", "read"]) == ["read", "write:rules"]
@@ -125,6 +172,25 @@ def test_normalize_scopes_rejects_unknown_and_missing_read():
         normalize_scopes(["read", "write:unknown"])
     with pytest.raises(ValueError, match="'read'"):
         normalize_scopes(["write:rules"])
+
+@pytest.mark.parametrize("scopes", [5, [1, "read"], [["read"]], [None]], ids=["int", "mixed", "nested", "none"])
+def test_normalize_scopes_rejects_non_string_elements(scopes):
+    """A ValueError like the other refusals, not a TypeError from set() or join()."""
+    with pytest.raises(ValueError, match="list of strings"):
+        normalize_scopes(scopes)
+
+@pytest.mark.parametrize("days", [0, -5], ids=["zero", "negative"])
+def test_create_refuses_an_expiry_below_one_day(db, user, days):
+    """0 must not slip through as 'never expires'; None is the only way to say that."""
+    with pytest.raises(ValueError, match="expires_in_days"):
+        token_service.create(db, user.id, "cli", ["read"], expires_in_days=days)
+
+    assert db.query(ApiToken).count() == 0
+
+def test_create_keeps_none_as_never_expiring(db, user):
+    token, _ = token_service.create(db, user.id, "cli", ["read"], expires_in_days=None)
+
+    assert token.expires_at is None
 
 
 def test_create_refuses_scopes_without_read(db, user):

@@ -10,7 +10,7 @@ from app.database import SessionLocal
 from app.models.user import User
 from app.services.auth_service import auth_service
 from app.services.category_service import category_service
-from app.services.token_service import ALL_SCOPES, PREFIX, token_service
+from app.services.token_service import ALL_SCOPES, PREFIX, has_valid_scopes, token_service
 
 _bearer = HTTPBearer(auto_error=False)
 USER_SCOPES = frozenset(ALL_SCOPES)
@@ -57,13 +57,17 @@ def get_auth_context(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     db: Session = Depends(get_db),
 ) -> AuthContext:
-    """Resolve the bearer credential: `fzw_…` is an agent token, anything else the session JWT."""
+    """Resolve the bearer credential: `fzw_…` is an agent token, anything else the session JWT.
+
+    The stored scopes count only as a list of strings; anything else (a direct DB
+    write) is an invalid token, never a 500 or access.
+    """
     if credentials is None:
         raise _unauthorized("Not authenticated.")
     secret = credentials.credentials
     if secret.startswith(PREFIX):
         row = token_service.verify(db, secret)
-        if row is None:
+        if row is None or not has_valid_scopes(row.scopes):
             raise _unauthorized("Invalid or revoked token.")
         user = auth_service.get_by_id(db, row.user_id)
         if not user or not user.is_active:

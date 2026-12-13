@@ -1,7 +1,8 @@
 """Agent tokens: read access within their scopes, never the user-only routes."""
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy import update
 
 from app.api.deps import USER_SCOPES, get_auth_context
 from app.database import SessionLocal
@@ -83,6 +84,31 @@ def test_unknown_agent_token_is_401(client, make_user):
     assert response.status_code == 401
     assert response.json()["detail"] == "Invalid or revoked token."
     assert response.headers["WWW-Authenticate"] == "Bearer"
+
+@pytest.mark.parametrize(
+    "stored, expected",
+    [
+        pytest.param(5, 401, id="int"),
+        pytest.param([["read"]], 401, id="nested list"),
+        pytest.param({"read": True}, 401, id="object"),
+        pytest.param([1, "read"], 401, id="mixed list"),
+        pytest.param([], 401, id="empty list"),
+        pytest.param(["read"], 200, id="list of strings"),
+    ],
+)
+def test_scopes_column_is_trusted_only_as_a_list_of_strings(client, make_user, db, stored, expected):
+    """Only a direct DB write puts anything else there; that is an invalid token, never a 500 or access."""
+    email, _ = make_user()
+    secret = agent_token(db, email, ["read"])
+    db.execute(update(ApiToken.__table__).values(scopes=stored))
+    db.commit()
+
+    response = client.get(f"{API}/transactions/", headers=auth(secret))
+
+    assert response.status_code == expected
+    if expected == 401:
+        assert response.json()["detail"] == "Invalid or revoked token."
+        assert response.headers["WWW-Authenticate"] == "Bearer"
 
 
 def test_missing_token_is_401(client, make_user):
@@ -175,6 +201,20 @@ def test_auth_context_is_stored_on_request_state(client, make_user, db):
     user_request, user = _resolve(db, jwt)
     assert user_request.state.auth is user
     assert (user.actor, user.token_id, user.scopes) == ("user", None, USER_SCOPES)
+
+def test_auth_context_itself_distrusts_scopes_that_are_not_a_list_of_strings(client, make_user, db, monkeypatch):
+    """The row is re-read after verify's commit, so the context must not trust verify's check blindly."""
+    email, _ = make_user()
+    secret = agent_token(db, email, ["read"])
+    token = db.query(ApiToken).one()
+    token.scopes = 5  # swapped in memory only: no commit, so nothing is persisted
+    monkeypatch.setattr(token_service, "verify", lambda session, candidate: token)
+
+    with pytest.raises(HTTPException) as refused:
+        _resolve(db, secret)
+
+    assert refused.value.status_code == 401
+    assert refused.value.detail == "Invalid or revoked token."
 
 
 def test_inactive_user_with_valid_token_is_401(client, make_user, db):
