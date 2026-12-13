@@ -9,6 +9,7 @@ import { categoriesApi } from "@/api/categories";
 import { rulesApi } from "@/api/rules";
 import type { TransactionCreate, TransactionStatus, MatchType } from "@/types";
 import { formatCurrency, formatDate, amountColor } from "@/lib/utils";
+import { normalizeAmount } from "@/lib/amount";
 import Badge from "@/components/ui/Badge";
 import Button from "@/components/ui/Button";
 import Select from "@/components/ui/Select";
@@ -46,16 +47,6 @@ function todayISO(): string {
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-/**
- * Normalise a user-entered amount to the API format: comma or dot decimal
- * separator → dot. Returns null when the input is not a valid decimal number.
- */
-function normalizeAmount(raw: string): string | null {
-  const s = raw.trim().replace(",", ".");
-  if (!/^[+-]?\d+(\.\d+)?$/.test(s)) return null;
-  return s.replace(/^\+/, "");
 }
 
 export default function TransactionsPage() {
