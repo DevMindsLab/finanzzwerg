@@ -2,6 +2,7 @@
 row is no longer in the state the action left it in; every undone unit gets an audit.undo row and its markers."""
 from __future__ import annotations
 
+import threading
 from datetime import date
 from decimal import Decimal
 
@@ -14,7 +15,7 @@ from app.models import AuditLog, Budget, Category, CSVPreset, Rule, Transaction
 from app.services import agent_writes
 from helpers import API, auth, create_category, upload_csv
 from conftest import PASSWORD
-from lock_helpers import TIMEOUT, a_held_after_its_count, request_in_thread, wait_for_lock_waiters
+from lock_helpers import TIMEOUT, a_held_after_its_count, is_lock, request_in_thread, wait_for_lock_waiters
 from undo_helpers import UNDOABLE_ACTIONS, all_rows, agent_rows, fresh_agent, listing, undo, undo_rows, undo_since
 
 TXNS = f"{API}/transactions"
@@ -677,6 +678,52 @@ def test_undo_takes_no_body_and_a_non_numeric_id_is_the_frameworks_422(client, m
     _, jwt = make_user()
     response = client.post(f"{API}/audit/not-a-number/undo", headers=auth(jwt))
     assert response.status_code == 422 and response.json()["detail"][0]["loc"] == ["path", "entry_id"], response.text
+
+
+def test_an_agent_write_that_waited_for_an_undo_reads_the_restored_rows(client, make_user, db):
+    """The other direction of the token lock: an undo held right after it took the lock, then a write of the same
+    token. The write waits in the database; once the undo committed, it judges and records the RESTORED row
+    (its before-state is uncategorized), not the one from before its wait."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    food = create_category(client, jwt, "Kiosk")
+    txn = manual(client, jwt)
+    assert client.post(f"{TXNS}/{txn['id']}/categorize", headers=writer.headers, json={"category_id": food["id"]}).status_code == 200
+    entry = entry_by_action(db, writer.token.id, "transaction.categorize")
+    locked = threading.Event()
+    release = threading.Event()
+
+    def after_cursor(conn, cursor, statement, parameters, context, executemany) -> None:
+        # Right after the undo's lock on the token's row: hold it there, before any data row is touched.
+        if locked.is_set() or not is_lock(statement) or "api_tokens" not in statement:
+            return
+        locked.set()
+        if not release.wait(TIMEOUT):
+            raise RuntimeError("the undo was never released after its token lock")
+
+    event.listen(engine, "after_cursor_execute", after_cursor)
+    try:
+        u_thread, u = request_in_thread(lambda: client.post(f"{API}/audit/{entry.id}/undo", headers=auth(jwt)))
+        assert locked.wait(TIMEOUT), "the undo never locked the token's row"
+        a_thread, a = request_in_thread(lambda: client.patch(f"{TXNS}/{txn['id']}", headers=writer.headers, json={"description": "Tea"}))
+        try:
+            wait_for_lock_waiters(1)
+            assert "response" not in a, "the agent's write did not wait for the undo"
+        finally:
+            release.set()
+        u_thread.join(TIMEOUT)
+        a_thread.join(TIMEOUT)
+        assert not u_thread.is_alive() and not a_thread.is_alive(), "a request did not finish"
+    finally:
+        release.set()
+        event.remove(engine, "after_cursor_execute", after_cursor)
+
+    assert u["response"].status_code == 200 and u["response"].json() == {"undone": 1, "skipped": 0}, u["response"].text
+    assert a["response"].status_code == 200, a["response"].text
+    row = txn_row(db, txn["id"])
+    assert (row.description, row.category_id, row.status.value) == ("Tea", None, "uncategorized")
+    update = entry_by_action(db, writer.token.id, "transaction.update")
+    assert (update.before["status"], update.before["category_id"], update.after["status"]) == ("uncategorized", None, "uncategorized")
 
 
 # ── POST /audit/undo-since ───────────────────────────────────────────────────
