@@ -4,7 +4,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 
 from app.config import settings
-from helpers import API, auth
+from helpers import API, auth, list_transactions
 
 MB = 1024 * 1024
 
@@ -111,6 +111,31 @@ def test_upload_at_the_limit_is_accepted(client, make_user):
     jobs = client.get(f"{API}/imports/", headers=auth(token)).json()
     assert len(jobs) == 1
     assert jobs[0]["total_rows"] == content.count(b"\r\n") - 1
+
+
+def test_upload_larger_than_the_multipart_field_default_still_imports(client, make_user, monkeypatch):
+    """A file well above Starlette's 1 MB default for a single multipart field imports.
+
+    Starlette (>= 0.47) caps every non-file form field at 1 MB in `request.form()`.
+    The CSV travels as a file part, which that cap does not touch, so the upload
+    is bound only by MAX_UPLOAD_SIZE_MB.
+    """
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 5)
+    _, token = make_user()
+    content = _csv_of_size(3 * MB)
+
+    response = _upload(client, token, content)
+
+    assert response.status_code == 202, response.text
+    job = client.get(f"{API}/imports/{response.json()['id']}", headers=auth(token)).json()
+    assert job["status"] == "completed"
+    # Every row of the whole file was parsed: nothing was cut off on the way in.
+    assert job["total_rows"] == content.count(b"\r\n") - 1
+    # _csv_of_size repeats one row, so the deduplicator keeps only the distinct ones.
+    assert job["processed_rows"] + job["duplicate_rows"] == job["total_rows"]
+    assert job["processed_rows"] > 0
+    assert job["error_message"] is None
+    assert len(list_transactions(client, token)) == job["processed_rows"]
 
 
 def test_upload_one_byte_over_the_limit_is_413(client, make_user, file_reads):
