@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import { FOCUSABLE, findOpener, focusTracker } from "@/lib/dialogFocus";
 
@@ -32,6 +33,9 @@ const tracker = focusTracker();
 const openDialogs: HTMLElement[] = [];
 
 export default function Modal({ isOpen, onClose, title, children, size = "md", footer, returnFocusRef }: ModalProps) {
+  const { t } = useTranslation();
+  // Unique per dialog, so that two open dialogs never share the id of their title.
+  const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   // The element that had the focus when the dialog opened; it gets it back on close.
   const openerRef = useRef<HTMLElement | null>(null);
@@ -106,7 +110,7 @@ export default function Modal({ isOpen, onClose, title, children, size = "md", f
       className="fixed inset-0 z-50 flex items-center justify-center p-4 outline-none"
       aria-modal="true"
       role="dialog"
-      aria-labelledby="modal-title"
+      aria-labelledby={titleId}
     >
       {/* Backdrop */}
       <div
@@ -123,15 +127,17 @@ export default function Modal({ isOpen, onClose, title, children, size = "md", f
       >
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-700">
-          <h2 id="modal-title" className="text-base font-semibold text-slate-900 dark:text-white">
+          <h2 id={titleId} className="text-base font-semibold text-slate-900 dark:text-white">
             {title}
           </h2>
+          {/* The icon is the whole button: its name comes from the label. */}
           <button
+            type="button"
             onClick={onClose}
             className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors rounded-lg p-1 hover:bg-slate-100 dark:hover:bg-slate-700"
-            aria-label="Close"
+            aria-label={t("common.close")}
           >
-            <X className="w-5 h-5" />
+            <X className="w-5 h-5" aria-hidden="true" />
           </button>
         </div>
 

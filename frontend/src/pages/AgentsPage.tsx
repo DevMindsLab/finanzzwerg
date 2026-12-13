@@ -21,6 +21,10 @@ export default function AgentsPage() {
   const [created, setCreated] = useState<ApiTokenCreated | null>(null);
   // The token the revoke dialog is about; null while it is closed.
   const [revokeTarget, setRevokeTarget] = useState<ApiToken | null>(null);
+  // Whether the last revoke went through: the dialog then returns the focus to the heading of the
+  // list instead of to the revoke button, which the revoked card no longer has.
+  const [revokeDone, setRevokeDone] = useState(false);
+  const agentsHeadingRef = useRef<HTMLHeadingElement>(null);
 
   const { data: tokens = [], isLoading, error } = useQuery({
     queryKey: ["tokens"],
@@ -82,9 +86,14 @@ export default function AgentsPage() {
     mutationFn: revokeToken,
     // The dialog closes once the revoke went through; after an error the token is
     // still listed, and the dialog stays so the user can retry or cancel.
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["tokens"] }); toast.success(t("agents.revoked")); setRevokeTarget(null); },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["tokens"] }); toast.success(t("agents.revoked")); setRevokeDone(true); setRevokeTarget(null); },
     onError: (err: Error) => toast.error(err.message),
   });
+
+  const openRevoke = (token: ApiToken) => {
+    setRevokeDone(false);
+    setRevokeTarget(token);
+  };
 
   // Drop the secret.
   const closeReveal = () => setCreated(null);
@@ -104,7 +113,10 @@ export default function AgentsPage() {
       <p className="text-sm text-slate-500 dark:text-slate-400">{t("agents.intro")}</p>
 
       <section className="space-y-3">
-        <h2 className="text-lg font-semibold text-slate-900 dark:text-white">{t("agents.agents_title")}</h2>
+        {/* tabIndex -1: the focus lands here after a revoke, when the button that opened the dialog is gone. */}
+        <h2 ref={agentsHeadingRef} tabIndex={-1} className="w-fit rounded-md text-lg font-semibold text-slate-900 dark:text-white">
+          {t("agents.agents_title")}
+        </h2>
         {isLoading ? (
           <div className="card">
             <div className="flex items-center justify-center h-40">
@@ -125,7 +137,7 @@ export default function AgentsPage() {
         ) : (
           <div className="grid gap-4 xl:grid-cols-2">
             {tokens.map((token) => (
-              <TokenCard key={token.id} token={token} onRevoke={setRevokeTarget} />
+              <TokenCard key={token.id} token={token} onRevoke={openRevoke} />
             ))}
           </div>
         )}
@@ -155,6 +167,7 @@ export default function AgentsPage() {
         onClose={() => { if (!revokeMutation.isPending) setRevokeTarget(null); }}
         title={t("agents.revoke_confirm_title")}
         size="sm"
+        returnFocusRef={revokeDone ? agentsHeadingRef : undefined}
         footer={
           <>
             <Button variant="secondary" onClick={() => setRevokeTarget(null)} disabled={revokeMutation.isPending}>
