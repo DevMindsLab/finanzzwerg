@@ -47,7 +47,7 @@ def test_invalid_regex_is_rejected_with_422(client, make_user):
     )
 
     assert response.status_code == 422
-    assert "regular expression" in response.json()["detail"][0]["msg"]
+    assert "regular expression" in response.json()["detail"]
     assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
 
 
@@ -61,7 +61,7 @@ def test_invalid_regex_on_update_is_rejected_and_rule_unchanged(client, make_use
     )
 
     assert response.status_code == 422
-    assert "regular expression" in response.json()["detail"][0]["msg"]
+    assert "regular expression" in response.json()["detail"]
     stored = client.get(f"{API}/rules/{rule_id}", headers=auth(token)).json()
     assert (stored["pattern"], stored["match_type"]) == (r"^coffee \d+$", "regex")
 
@@ -137,7 +137,7 @@ def test_pathological_compile_pattern_is_rejected_quickly(client, make_user):
     elapsed = time.monotonic() - started
 
     assert response.status_code == 422, response.text
-    assert "Pattern is too complex to compile." in response.json()["detail"][0]["msg"]
+    assert response.json()["detail"] == "Pattern is too complex to compile."
     assert elapsed < 6.0
     assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
 
@@ -156,7 +156,7 @@ def test_memory_heavy_pattern_is_rejected(client, make_user, pattern):
     )
 
     assert response.status_code == 422, response.text
-    assert "Pattern is too complex to compile." in response.json()["detail"][0]["msg"]
+    assert response.json()["detail"] == "Pattern is too complex to compile."
     assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
 
 
@@ -221,22 +221,17 @@ def _warnings(caplog) -> list:
     return [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
-@pytest.fixture
-def engine_logger(monkeypatch) -> logging.Logger:
-    """The harness runs Alembic's fileConfig after importing the app, which disables the app loggers."""
-    logger = logging.getLogger("app.services.rule_service")
-    monkeypatch.setattr(logger, "disabled", False)
-    return logger
+ENGINE_LOGGER_NAME = "app.services.rule_service"
 
 
-def test_regex_timeout_is_logged_once_per_rule(client, make_user, caplog, engine_logger):
+def test_regex_timeout_is_logged_once_per_rule(client, make_user, caplog):
     _, token = make_user()
     category_id = create_category(client, token, "Streaming")["id"]
     upload_csv(client, token, [[f"2026-11-0{day}", "-9.99", "a" * 40 + "b"] for day in (1, 2, 3)])
     _create_rule(client, token, category_id, pattern=r"(a|aa)+$", match_type="regex")
     caplog.clear()
 
-    with caplog.at_level(logging.WARNING, logger=engine_logger.name):
+    with caplog.at_level(logging.WARNING, logger=ENGINE_LOGGER_NAME):
         response = client.post(f"{API}/rules/apply", headers=auth(token))
 
     assert response.json() == {"categorized": 0}
@@ -245,14 +240,14 @@ def test_regex_timeout_is_logged_once_per_rule(client, make_user, caplog, engine
     assert "(a|aa)+$" in warnings[0].getMessage()
 
 
-def test_legacy_invalid_regex_rule_is_skipped_and_logged_once(client, make_user, caplog, engine_logger):
+def test_legacy_invalid_regex_rule_is_skipped_and_logged_once(client, make_user, caplog):
     email, token = make_user()
     category_id = create_category(client, token, "Streaming")["id"]
     upload_csv(client, token, [["2026-11-03", "-9.99", "coffee"], ["2026-11-04", "-9.99", "tea"], ["2026-11-05", "-9.99", "cake"]])
     _insert_legacy_regex_rule(email, category_id, "(")
     caplog.clear()
 
-    with caplog.at_level(logging.WARNING, logger=engine_logger.name):
+    with caplog.at_level(logging.WARNING, logger=ENGINE_LOGGER_NAME):
         response = client.post(f"{API}/rules/apply", headers=auth(token))
 
     assert response.status_code == 200

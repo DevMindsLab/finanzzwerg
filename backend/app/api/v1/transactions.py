@@ -2,6 +2,7 @@ from datetime import date
 from decimal import Decimal
 
 from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.api.deps import DB, CurrentUser, require_owned_category
@@ -103,21 +104,41 @@ def update_transaction(txn_id: int, data: TransactionUpdate, db: Session = DB, c
     return txn
 
 
-@router.post("/{txn_id}/categorize", response_model=TransactionResponse)
-def categorize_transaction(txn_id: int, data: TransactionCategorize, db: Session = DB, current_user: User = CurrentUser):
-    require_owned_category(db, data.category_id, current_user.id)
-    txn = transaction_service.categorize(db, txn_id, data, current_user.id)
-    if not txn:
-        raise HTTPException(status_code=404, detail="Transaction not found.")
-
-    if data.create_rule and data.rule_pattern:
+def _auto_rule(data: TransactionCategorize) -> RuleCreate | None:
+    """The rule a categorize request asks for — validated before anything is written."""
+    if not (data.create_rule and data.rule_pattern):
+        return None
+    try:
         rule_create = RuleCreate(
             name=f"Auto: {data.rule_pattern[:80]}",
             pattern=data.rule_pattern,
             category_id=data.category_id,
         )
-        rule_service.create(db, rule_create, current_user.id)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=[
+                {"type": err["type"], "loc": ["body", *err["loc"]], "msg": err["msg"], "input": err["input"]}
+                for err in exc.errors()
+            ],
+        ) from exc
+    # Auto rules match as substrings, so the pattern is plain text: no regex
+    # check here. Should the rule later be switched to match_type "regex", the
+    # rule service validates the pattern at that point.
+    return rule_create
 
+
+@router.post("/{txn_id}/categorize", response_model=TransactionResponse)
+def categorize_transaction(txn_id: int, data: TransactionCategorize, db: Session = DB, current_user: User = CurrentUser):
+    require_owned_category(db, data.category_id, current_user.id)
+    # The rule is validated first: an unusable pattern must leave the
+    # transaction uncategorized instead of half-applying the request.
+    rule_create = _auto_rule(data)
+    txn = transaction_service.categorize(db, txn_id, data, current_user.id)
+    if not txn:
+        raise HTTPException(status_code=404, detail="Transaction not found.")
+    if rule_create is not None:
+        rule_service.create(db, rule_create, current_user.id)
     return txn
 
 
