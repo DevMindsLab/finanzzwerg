@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import toast from "react-hot-toast";
@@ -89,6 +89,10 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
 
   const [dialog, setDialog] = useState<UndoDialog | null>(null);
   const [dialogError, setDialogError] = useState<{ text: string; detail?: string; final: boolean } | null>(null);
+  // Whether the last undo went through: the dialog then returns the focus to the heading of the log
+  // instead of to the undo button, which the undone entry no longer has.
+  const [undoDone, setUndoDone] = useState(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
 
   const undoMutation = useMutation({
     // Undoing any entry of a group undoes the whole group; everything-from-here goes with the newest entry's id.
@@ -98,6 +102,7 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
       qc.invalidateQueries({ queryKey: ["audit"] });
       qc.invalidateQueries({ queryKey: ["tokens"] });
       toast.success(t("agents.activity.undo_done", { undone: result.undone, skipped: result.skipped }));
+      setUndoDone(true);
       setDialog(null);
       setDialogError(null);
     },
@@ -111,6 +116,7 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
 
   const openDialog = (target: UndoDialog) => {
     setDialogError(null);
+    setUndoDone(false);
     setDialog(target);
   };
   const closeDialog = () => {
@@ -172,7 +178,8 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
     <section className="space-y-3">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900 dark:text-white">{t("agents.activity.title")}</h2>
+          {/* tabIndex -1: the focus lands here after an undo, when the button that opened the dialog is gone. */}
+          <h2 ref={headingRef} tabIndex={-1} className="w-fit rounded-md text-lg font-semibold text-slate-900 dark:text-white">{t("agents.activity.title")}</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{t("agents.activity.intro")}</p>
         </div>
         <div className="w-full sm:w-64">
@@ -188,23 +195,24 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
       <div className="card overflow-hidden">
         {query.isLoading ? (
           <div className="flex items-center justify-center h-40">
-            <div className="animate-spin w-7 h-7 border-2 border-brand-600 border-t-transparent rounded-full" />
+            <div aria-hidden="true" className="animate-spin w-7 h-7 border-2 border-brand-600 border-t-transparent rounded-full" />
+            <span role="status" className="sr-only">{t("agents.loading")}</span>
           </div>
         ) : query.isError ? (
-          <div className="flex flex-col items-center justify-center gap-3 h-40 text-rose-600 p-6">
+          <div className="flex flex-col items-center justify-center gap-3 h-40 text-rose-600 dark:text-rose-400 p-6">
             <div className="flex items-center gap-3">
               <AlertCircle className="w-5 h-5 shrink-0" />
-              <p>{t("agents.activity.load_error")}</p>
+              <p role="alert">{t("agents.activity.load_error")}</p>
             </div>
             <Button variant="secondary" size="sm" onClick={() => query.refetch()}>
               {t("agents.activity.retry")}
             </Button>
           </div>
         ) : groups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-40 gap-2 text-slate-400">
-            <Activity className="w-10 h-10 opacity-40" />
-            <p className="text-sm">{filter === "" ? t("agents.activity.empty") : t("agents.activity.empty_filtered", { name: tokenNames.get(Number(filter))?.name ?? "" })}</p>
-            <p className="text-xs">{t("agents.activity.empty_hint")}</p>
+          <div className="flex flex-col items-center justify-center h-40 gap-2">
+            <Activity className="w-10 h-10 text-slate-400 opacity-40" aria-hidden="true" />
+            <p className="text-sm text-slate-500 dark:text-slate-400">{filter === "" ? t("agents.activity.empty") : t("agents.activity.empty_filtered", { name: tokenNames.get(Number(filter))?.name ?? "" })}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">{t("agents.activity.empty_hint")}</p>
           </div>
         ) : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-700/60">
@@ -259,20 +267,18 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
                   <ul className="mt-3 space-y-1">
                     {group.entries.map((entry) => {
                       const parts = changeParts(entry);
+                      // An undone row is not dimmed: its texts keep full contrast; the badge and the strike-through say that it is undone.
                       return (
                         <li
                           key={entry.id}
-                          className={cn(
-                            "flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg px-3 py-2 bg-slate-50 dark:bg-slate-900/40",
-                            entry.undone && "opacity-60",
-                          )}
+                          className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg px-3 py-2 bg-slate-50 dark:bg-slate-900/40"
                         >
                           <div className="min-w-0 flex-1 text-sm">
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                              <span className="font-medium text-slate-700 dark:text-slate-200">
+                              <span className={cn("font-medium text-slate-700 dark:text-slate-200", entry.undone && "line-through")}>
                                 {t(actionKey(entry.action), { defaultValue: entry.action })}
                               </span>
-                              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">{resourceLabel(t, entry)}</span>
+                              <span className={cn("font-mono text-xs text-slate-500 dark:text-slate-400", entry.undone && "line-through")}>{resourceLabel(t, entry)}</span>
                               {entry.undone && (
                                 <Badge variant="default">
                                   <Undo2 className="w-3 h-3" />
@@ -323,6 +329,7 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
         onClose={closeDialog}
         title={dialog?.kind === "since" ? t("agents.activity.undo_all_title") : t("agents.activity.undo_title")}
         size="sm"
+        returnFocusRef={undoDone ? headingRef : undefined}
         footer={
           <>
             <Button variant="secondary" onClick={closeDialog} disabled={undoMutation.isPending}>
@@ -363,7 +370,7 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
             )}
             <p className="text-xs text-slate-500 dark:text-slate-400">{t("agents.activity.undo_note")}</p>
             {dialogError && (
-              <div className="flex items-start gap-2 text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
+              <div role="alert" className="flex items-start gap-2 text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <div className="min-w-0">
                   <p>{dialogError.text}</p>

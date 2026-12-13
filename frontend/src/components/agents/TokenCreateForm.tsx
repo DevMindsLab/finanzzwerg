@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Lock } from "lucide-react";
 import type { ApiTokenCreate } from "@/types";
 import { TIERS, type TierId } from "@/lib/agents";
 import Button from "@/components/ui/Button";
@@ -68,13 +69,14 @@ export default function TokenCreateForm({
         {TIERS.map((tier) => {
           const checked = form.tier === tier.id;
           return (
+            // Not dimmed: a locked level keeps its contrast; the lock, the not-allowed cursor and the disabled radio say that it is locked.
             <label
               key={tier.id}
               className={`flex items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors ${
                 checked
                   ? "border-brand-500 bg-brand-50 dark:bg-brand-900/40"
                   : "border-slate-300 bg-white dark:border-slate-600 dark:bg-slate-800"
-              } ${tier.unlocked ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
+              } ${tier.unlocked ? "cursor-pointer" : "cursor-not-allowed"}`}
             >
               <input
                 type="radio"
@@ -89,7 +91,8 @@ export default function TokenCreateForm({
                 <span className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-800 dark:text-slate-200">
                   {t(tier.labelKey)}
                   {!tier.unlocked && (
-                    <span className="text-xs font-normal text-amber-600 dark:text-amber-400">
+                    <span className="inline-flex items-center gap-1 text-xs font-normal text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
                       {t("agents.level_locked")}
                     </span>
                   )}
@@ -132,7 +135,7 @@ export default function TokenCreateForm({
       />
 
       {error && (
-        <p className="text-sm text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
+        <p role="alert" className="text-sm text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
           {error}
         </p>
       )}
