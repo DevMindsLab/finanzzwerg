@@ -5,6 +5,7 @@ from decimal import Decimal
 from sqlalchemy import case, extract, func
 from sqlalchemy.orm import Query, Session, joinedload
 
+from app.core.csv_parser import _compute_hash
 from app.models.category import Category
 from app.models.transaction import Transaction, TransactionStatus
 from app.schemas.dashboard import CategoryBreakdown, MonthlyStats
@@ -14,6 +15,7 @@ from app.schemas.transaction import (
     TransactionCreate,
     TransactionListResponse,
     TransactionListResponseWithRaw,
+    TransactionManualCreate,
     TransactionResponse,
     TransactionResponseWithRaw,
     TransactionUpdate,
@@ -137,6 +139,28 @@ class TransactionService:
 
     def create(self, db: Session, data: TransactionCreate) -> Transaction:
         txn = Transaction(**data.model_dump())
+        db.add(txn)
+        db.commit()
+        db.refresh(txn)
+        return txn
+
+    def create_manual(self, db: Session, data: TransactionManualCreate, user_id: int) -> Transaction:
+        """A manually entered transaction.
+
+        It carries the same hash the CSV parser computes for (date, amount,
+        description), so a later import of the same row is skipped as a
+        duplicate instead of inserting a second transaction.
+        """
+        txn = Transaction(
+            user_id=user_id,
+            date=data.date,
+            amount=data.amount,
+            description=data.description,
+            category_id=data.category_id,
+            status=TransactionStatus.CATEGORIZED if data.category_id is not None else TransactionStatus.UNCATEGORIZED,
+            raw_data=None,
+            hash=_compute_hash(data.date, data.amount, data.description),
+        )
         db.add(txn)
         db.commit()
         db.refresh(txn)

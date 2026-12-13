@@ -1,7 +1,7 @@
 from datetime import date as Date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.transaction import TransactionStatus
 from app.schemas.category import CategoryResponse
@@ -80,3 +80,22 @@ class TransactionListResponseWithRaw(BaseModel):
     page: int
     page_size: int
     pages: int
+
+
+class TransactionManualCreate(TransactionBase):
+    """Body of POST /transactions/ — the manual entry dialog's payload."""
+
+    category_id: int | None = None
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _strip_description(cls, value: str) -> str:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _validate_manual_entry(self) -> "TransactionManualCreate":
+        if self.amount == 0:
+            raise ValueError("Amount must not be zero.")
+        if not self.description:
+            raise ValueError("Description must not be empty.")
+        return self

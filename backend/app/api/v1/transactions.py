@@ -18,6 +18,7 @@ from app.schemas.transaction import (
     BulkCategorize,
     TransactionCategorize,
     TransactionListResponse,
+    TransactionManualCreate,
     TransactionResponse,
     TransactionResponseWithRaw,
     TransactionUpdate,
@@ -94,6 +95,13 @@ def list_transactions(
         # declared response_model above stays the flag-less shape.
         return JSONResponse(content=result.model_dump(mode="json"))
     return result
+
+
+@router.post("/", response_model=TransactionResponse, status_code=status.HTTP_201_CREATED)
+def create_transaction(data: TransactionManualCreate, db: Session = DB, current_user: User = CurrentUser):
+    if data.category_id is not None:
+        require_owned_category(db, data.category_id, current_user.id)
+    return transaction_service.create_manual(db, data, current_user.id)
 
 
 @router.get("/inbox", response_model=TransactionListResponse)
