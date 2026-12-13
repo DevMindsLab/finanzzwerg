@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import DB, AuthContext, get_auth_context
 from app.core.security import verify_password
 from app.models.api_token import ApiToken
-from app.schemas.token import TokenCreate, TokenCreatedResponse, TokenResponse
+from app.schemas.token import TokenCreate, TokenCreatedResponse, TokenResponse, TokenUpdate
 from app.services.audit_service import audit_service
 from app.services.limits_service import validate_limits
 from app.services.token_service import normalize_scopes, token_service
@@ -32,6 +32,7 @@ def _state(token: ApiToken, *keys: str) -> dict:
         "scopes": token.scopes,
         "expires_at": _iso(token.expires_at),
         "paused_at": _iso(token.paused_at),
+        "limits": token.limits,
     }
     return {key: fields[key] for key in keys or ("name", "scopes", "expires_at")}
 
@@ -52,6 +53,19 @@ def _checked_limits(value: dict | None) -> dict | None:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
 
+def _granted_scopes(scopes: list[str]) -> list[str]:
+    """Normalized scopes this milestone can grant: read only, so far. Anything else is a 422 with a plain-string detail."""
+    try:
+        normalized = normalize_scopes(scopes)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    if not set(normalized) <= set(AVAILABLE_SCOPES):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Only the read scope is available so far."
+        )
+    return normalized
+
+
 @router.post(
     "/",
     response_model=TokenCreatedResponse,
@@ -62,14 +76,7 @@ def _checked_limits(value: dict | None) -> dict | None:
 def create_token(data: TokenCreate, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
     if not verify_password(data.password, ctx.user.password_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Wrong password.")
-    try:
-        scopes = normalize_scopes(data.scopes)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
-    if scopes != AVAILABLE_SCOPES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Only the read scope is available so far."
-        )
+    scopes = _granted_scopes(data.scopes)
     # One transaction for the token and its audit entry: the service only flushes, the commit below is for both.
     token, secret = token_service.create(
         db, ctx.user.id, data.name, scopes, data.expires_in_days, limits=_checked_limits(data.limits), commit=False
@@ -82,6 +89,32 @@ def create_token(data: TokenCreate, request: Request, db: Session = DB, ctx: Aut
 @router.get("/", response_model=list[TokenResponse], summary="List the user's API tokens", operation_id="tokens_list")
 def list_tokens(db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
     return db.query(ApiToken).filter(ApiToken.user_id == ctx.user.id).order_by(ApiToken.id.desc()).all()
+
+
+@router.patch(
+    "/{token_id}",
+    response_model=TokenResponse,
+    summary="Change the name, scopes or limits of an API token",
+    operation_id="tokens_update",
+)
+def update_token(
+    token_id: int, data: TokenUpdate, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)
+):
+    token = _owned_token(db, token_id, ctx.user.id)
+    before = _state(token, "name", "scopes", "limits")
+    # Only what was sent changes: an omitted field keeps its value, a null resets the limits.
+    if "name" in data.model_fields_set:
+        token.name = data.name
+    if "scopes" in data.model_fields_set:
+        token.scopes = _granted_scopes(data.scopes)
+    if "limits" in data.model_fields_set:
+        token.limits = _checked_limits(data.limits)
+    after = _state(token, "name", "scopes", "limits")
+    if after != before:
+        # One transaction for the change and its audit entry: nothing is flushed before the entry is added.
+        audit_service.record(db, ctx, "token.update", "token", token.id, before, after, request.state.request_id)
+        db.commit()
+    return token
 
 
 @router.post(

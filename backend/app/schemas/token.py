@@ -1,8 +1,19 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, WithJsonSchema, computed_field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    WithJsonSchema,
+    computed_field,
+    model_validator,
+)
 
+from app.schemas.guards import reject_nulls
 from app.services.limits_service import effective_limits
 
 # Stripped before the length is measured: a name of blanks is refused, and one
@@ -46,6 +57,22 @@ class TokenCreate(BaseModel):
     expires_in_days: StrictInt | None = Field(default=None, ge=1, le=3650)  # None: never expires
     limits: TokenLimitsBody  # None: the defaults from config
     password: str
+
+
+class TokenUpdate(BaseModel):
+    """Body of PATCH /tokens/{token_id}: every field optional. Null leaves name and scopes as they are; `limits: null` means the defaults."""
+
+    name: TokenName | None = None
+    scopes: list[str] | None = Field(default=None, min_length=1, max_length=20)
+    limits: TokenLimitsBody  # null: back to the defaults
+
+    _required_fields = reject_nulls("name", "scopes")
+
+    @model_validator(mode="after")
+    def _at_least_one_field(self) -> "TokenUpdate":
+        if not self.model_fields_set:
+            raise ValueError("Send at least one of name, scopes and limits.")
+        return self
 
 
 class TokenResponse(BaseModel):
