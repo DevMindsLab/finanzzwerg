@@ -4,7 +4,7 @@ from decimal import Decimal
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser
+from app.api.deps import DB, CurrentUser, require_owned_category
 from app.models.transaction import TransactionStatus
 from app.models.user import User
 from app.schemas.rule import RuleCreate
@@ -95,6 +95,8 @@ def get_transaction(txn_id: int, db: Session = DB, current_user: User = CurrentU
 
 @router.patch("/{txn_id}", response_model=TransactionResponse)
 def update_transaction(txn_id: int, data: TransactionUpdate, db: Session = DB, current_user: User = CurrentUser):
+    if "category_id" in data.model_fields_set and data.category_id is not None:
+        require_owned_category(db, data.category_id, current_user.id)
     txn = transaction_service.update(db, txn_id, data, current_user.id)
     if not txn:
         raise HTTPException(status_code=404, detail="Transaction not found.")
@@ -103,6 +105,7 @@ def update_transaction(txn_id: int, data: TransactionUpdate, db: Session = DB, c
 
 @router.post("/{txn_id}/categorize", response_model=TransactionResponse)
 def categorize_transaction(txn_id: int, data: TransactionCategorize, db: Session = DB, current_user: User = CurrentUser):
+    require_owned_category(db, data.category_id, current_user.id)
     txn = transaction_service.categorize(db, txn_id, data, current_user.id)
     if not txn:
         raise HTTPException(status_code=404, detail="Transaction not found.")
@@ -120,6 +123,7 @@ def categorize_transaction(txn_id: int, data: TransactionCategorize, db: Session
 
 @router.post("/bulk-categorize", response_model=dict)
 def bulk_categorize(data: BulkCategorize, db: Session = DB, current_user: User = CurrentUser):
+    require_owned_category(db, data.category_id, current_user.id)
     updated = transaction_service.bulk_categorize(db, data, current_user.id)
     return {"updated": updated}
 

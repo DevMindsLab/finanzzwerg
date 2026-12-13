@@ -3,7 +3,7 @@ from datetime import date
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import DB, CurrentUser
+from app.api.deps import DB, CurrentUser, require_owned_category
 from app.models.user import User
 from app.schemas.budget import BudgetCreate, BudgetResponse, BudgetUpdate
 from app.services.budget_service import budget_service
@@ -26,6 +26,7 @@ def list_budgets(
 
 @router.post("/", response_model=BudgetResponse, status_code=status.HTTP_201_CREATED)
 def create_budget(data: BudgetCreate, db: Session = DB, current_user: User = CurrentUser):
+    require_owned_category(db, data.category_id, current_user.id)
     if budget_service.get_by_category(db, data.category_id, current_user.id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
