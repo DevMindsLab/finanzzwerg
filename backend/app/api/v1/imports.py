@@ -46,6 +46,9 @@ def get_import_job(job_id: int, db: Session = DB, current_user: User = CurrentUs
     return job
 
 
+# A plain def, not async: FastAPI runs it in the threadpool, so its synchronous database work — the wait for the
+# acting token's row lock included (agent_writes) — stays off the event loop. As an async endpoint it froze every
+# request of every user for as long as another write of the token held the lock.
 @router.post(
     "/upload",
     response_model=ImportJobResponse,
@@ -53,7 +56,7 @@ def get_import_job(job_id: int, db: Session = DB, current_user: User = CurrentUs
     summary="Upload a CSV file and start an import job",
     operation_id="imports_upload",
 )
-async def upload_csv(
+def upload_csv(
     request: Request,
     file: UploadFile,
     background_tasks: BackgroundTasks,
@@ -92,7 +95,7 @@ async def upload_csv(
 
     chunks: list[bytes] = []
     received = 0
-    while chunk := await file.read(_READ_CHUNK_SIZE):
+    while chunk := file.file.read(_READ_CHUNK_SIZE):  # the spooled file, read synchronously like the rest of the endpoint
         received += len(chunk)
         if received > max_bytes:
             raise HTTPException(

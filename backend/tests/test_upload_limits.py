@@ -1,6 +1,7 @@
 """The upload size limit holds while the request body is read, not after buffering it."""
+from tempfile import SpooledTemporaryFile
+
 import pytest
-from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 
 from app.config import settings
@@ -37,20 +38,22 @@ def multipart_parse(monkeypatch):
 
 @pytest.fixture
 def file_reads(monkeypatch):
-    """Log every UploadFile.read call as (requested size, bytes returned).
+    """Log every read of the upload's spooled file as (requested size, bytes returned).
 
     The limit is about memory, so the observable behaviour is how much of the
     file the endpoint pulls and in which portions; the log is that boundary.
+    The endpoint reads the file synchronously (UploadFile.file, a
+    SpooledTemporaryFile) in the threadpool, so the log hooks that file's read.
     """
     calls: list[tuple[int, int]] = []
-    original = UploadFile.read
+    original = SpooledTemporaryFile.read
 
-    async def read(self, size=-1):
-        chunk = await original(self, size)
-        calls.append((size, len(chunk)))
+    def read(self, *args):
+        chunk = original(self, *args)
+        calls.append((args[0] if args else -1, len(chunk)))
         return chunk
 
-    monkeypatch.setattr(UploadFile, "read", read)
+    monkeypatch.setattr(SpooledTemporaryFile, "read", read)
     return calls
 
 

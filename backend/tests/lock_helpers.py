@@ -114,6 +114,11 @@ class LockHolder(threading.Thread):
     def release(self) -> None:
         self._release.set()
 
+    @property
+    def holding(self) -> bool:
+        """Still inside its locked span: neither released nor timed out."""
+        return self.is_alive() and self.locked.is_set() and not self._release.is_set()
+
 
 @contextmanager
 def lock_held(token_id: int, seconds: float = TIMEOUT):
