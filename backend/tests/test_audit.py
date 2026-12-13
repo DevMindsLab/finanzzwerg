@@ -21,6 +21,8 @@ ENTRY_FIELDS = {
     "after",
     "request_id",
     "created_at",
+    "undone",
+    "undoable",
 }
 
 
