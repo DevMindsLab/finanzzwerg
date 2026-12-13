@@ -25,13 +25,14 @@ _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 class ApiError(Exception):
-    """HTTP error with a machine-readable `code`."""
+    """HTTP error with a machine-readable `code`, and optionally headers such as `Retry-After`."""
 
-    def __init__(self, status_code: int, code: str, detail: str) -> None:
+    def __init__(self, status_code: int, code: str, detail: str, headers: dict[str, str] | None = None) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.code = code
         self.detail = detail
+        self.headers = headers
 
 
 def _as_text(value):
@@ -118,6 +119,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
             response = JSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.detail, "code": exc.code, "request_id": request_id},
+                headers=exc.headers,
             )
         except Exception:
             logger.exception(

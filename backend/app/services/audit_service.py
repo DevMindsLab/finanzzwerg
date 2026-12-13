@@ -43,11 +43,28 @@ class AuditService:
             )
         )
 
-    def list(self, db: Session, user_id: int, limit: int, before_id: int | None = None) -> list[AuditLog]:
-        """The user's entries, newest first, at most `limit`; with `before_id` only the ones older than it."""
+    def list(
+        self,
+        db: Session,
+        user_id: int,
+        limit: int,
+        before_id: int | None = None,
+        actor: str | None = None,
+        api_token_id: int | None = None,
+    ) -> list[AuditLog]:
+        """The user's entries, newest first, at most `limit`; with `before_id` only the ones older than it.
+
+        `actor` and `api_token_id` narrow that to what the user did directly or
+        through one token. The user_id stays on the statement either way, so
+        another user's token id simply matches nothing.
+        """
         statement = select(AuditLog).where(AuditLog.user_id == user_id)
         if before_id is not None:
             statement = statement.where(AuditLog.id < before_id)
+        if actor is not None:
+            statement = statement.where(AuditLog.actor == actor)
+        if api_token_id is not None:
+            statement = statement.where(AuditLog.api_token_id == api_token_id)
         return list(db.execute(statement.order_by(AuditLog.id.desc()).limit(limit)).scalars())
 
 

@@ -88,6 +88,20 @@ def test_unknown_agent_token_is_401(client, make_user):
     assert response.json()["detail"] == "Invalid or revoked token."
     assert response.headers["WWW-Authenticate"] == "Bearer"
 
+
+def test_paused_token_is_401(client, make_user, db):
+    """Paused is not revoked: the secret is still valid, only out of service until the owner resumes it."""
+    email, _ = make_user()
+    user = auth_service.get_by_email(db, email)
+    token, secret = token_service.create(db, user.id, "cli", ["read"], None)
+    token_service.pause_if_active(db, token.id, user.id)
+
+    response = client.get(f"{API}/transactions/", headers=auth(secret))
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Token is paused."
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
 @pytest.mark.parametrize(
     "stored, expected",
     [

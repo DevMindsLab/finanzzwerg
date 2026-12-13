@@ -219,6 +219,17 @@ def test_create_refuses_scopes_without_read(db, user):
     assert db.query(ApiToken).count() == 0
 
 
+def test_create_stores_limits_in_the_services_form_and_refuses_the_rest(db, user):
+    """Whoever calls the service, only what limits_service returns is written."""
+    token, _ = token_service.create(db, user.id, "cli", ["read"], None, limits={"max_bulk": 7, "budget_max_change_abs": "10"})
+
+    assert token.limits == {"max_bulk": 7, "budget_max_change_abs": "10.00"}
+    with pytest.raises(ValueError, match="Unknown limit"):
+        token_service.create(db, user.id, "cli", ["read"], None, limits={"nope": 1})
+
+    assert db.query(ApiToken).count() == 1
+
+
 def test_revoke_leaves_other_users_tokens_alone(db, user):
     other = auth_service.register(db, UserRegister(email="other@example.com", password=PASSWORD))
     token, secret = token_service.create(db, user.id, "cli", ["read"], None)
@@ -258,3 +269,49 @@ def test_revoke_if_active_leaves_other_users_tokens_alone(db, user):
 
     assert token_service.revoke_if_active(db, token.id, other.id) is False
     assert token_service.verify(db, secret) is not None
+
+
+def test_pause_and_resume_are_conditional_updates(db, user):
+    """Each changes the row once; a repeat, or somebody else's token, finds nothing left to change."""
+    other = auth_service.register(db, UserRegister(email="other@example.com", password=PASSWORD))
+    token, secret = token_service.create(db, user.id, "cli", ["read"], None)
+    assert token_service.pause_if_active(db, token.id, other.id) is None
+    assert token_service.resume_if_paused(db, token.id, other.id) is False
+    assert token_service.resume_if_paused(db, token.id, user.id) is False  # nothing paused yet
+
+    paused_at = token_service.pause_if_active(db, token.id, user.id)
+
+    assert paused_at is not None and paused_at.tzinfo is not None
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == token.id).scalar() == paused_at
+    assert token_service.pause_if_active(db, token.id, user.id) is None  # a repeat finds it paused
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == token.id).scalar() == paused_at
+    # Pausing is the owner's decision, not a verdict on the secret: verify leaves the row valid and says nothing about it.
+    assert token_service.verify(db, secret) is not None
+
+    assert token_service.resume_if_paused(db, token.id, user.id) is True
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == token.id).scalar() is None
+    assert token_service.resume_if_paused(db, token.id, user.id) is False
+
+
+def test_pausing_and_resuming_leave_a_revoked_token_alone(db, user):
+    """Revoked is final: a revoked token is neither paused nor resumed, whatever state it was in when it was revoked."""
+    token, _ = token_service.create(db, user.id, "cli", ["read"], None)
+    token_service.revoke(db, token.id, user.id)
+
+    assert token_service.pause_if_active(db, token.id, user.id) is None
+    assert token_service.resume_if_paused(db, token.id, user.id) is False  # unpaused anyway
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == token.id).scalar() is None
+
+    other, _ = token_service.create(db, user.id, "other", ["read"], None)
+    assert token_service.pause_if_active(db, other.id, user.id) is not None
+    token_service.revoke(db, other.id, user.id)
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == other.id).scalar() is not None  # paused stays paused
+
+    assert token_service.resume_if_paused(db, other.id, user.id) is False
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == other.id).scalar() is not None

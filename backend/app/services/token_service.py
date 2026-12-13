@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models.api_token import ApiToken
+from app.services.limits_service import validate_limits
 
 PREFIX = "fzw_"
 ALL_SCOPES = ("read", "propose", "write:transactions", "write:rules", "write:categories", "write:budgets", "write:imports")
@@ -46,12 +47,21 @@ def has_valid_scopes(value: object) -> bool:
 
 class TokenService:
     def create(
-        self, db: Session, user_id: int, name: str, scopes: list[str], expires_in_days: int | None, commit: bool = True
+        self,
+        db: Session,
+        user_id: int,
+        name: str,
+        scopes: list[str],
+        expires_in_days: int | None,
+        limits: dict | None = None,
+        commit: bool = True,
     ) -> tuple[ApiToken, str]:
         """Store a new token and return it together with its secret (the only time it exists).
 
-        With `commit=False` the row is only flushed: it stays in the caller's
-        transaction, which can then commit it together with its audit entry.
+        `limits` is validated here as well, so nothing but the storable form
+        limits_service returns is ever written, whoever calls. With `commit=False`
+        the row is only flushed: it stays in the caller's transaction, which can
+        then commit it together with its audit entry.
         """
         if expires_in_days is not None and expires_in_days < 1:
             raise ValueError(f"expires_in_days must be 1 or more, got {expires_in_days} (None means never).")
@@ -63,6 +73,7 @@ class TokenService:
             prefix=secret[:8],
             scopes=normalize_scopes(scopes),
             expires_at=datetime.now(timezone.utc) + timedelta(days=expires_in_days) if expires_in_days else None,
+            limits=validate_limits(limits),
         )
         db.add(token)
         if commit:
@@ -151,6 +162,56 @@ class TokenService:
         if commit:
             db.commit()
         return revoked
+
+    def pause_if_active(self, db: Session, token_id: int, user_id: int, commit: bool = True) -> datetime | None:
+        """Pause the token with one conditional UPDATE: the `paused_at` written, or None when nothing was paused.
+
+        Only the request whose UPDATE finds the token active and unpaused
+        changes the row; a repeat, or a concurrent request that got there
+        first, gets zero rows, so None tells it that it paused nothing and must
+        not audit a second time. A revoked token is final: it is never paused.
+        None also for a token the user does not own. With `commit=False` the
+        change stays in the caller's transaction, to be committed with its
+        audit entry.
+        """
+        paused_at = datetime.now(timezone.utc)
+        statement = (
+            update(ApiToken.__table__)
+            .where(
+                ApiToken.id == token_id,
+                ApiToken.user_id == user_id,
+                ApiToken.revoked_at.is_(None),
+                ApiToken.paused_at.is_(None),
+            )
+            .values(paused_at=paused_at)
+        )
+        paused = db.execute(statement).rowcount == 1
+        if commit:
+            db.commit()
+        return paused_at if paused else None
+
+    def resume_if_paused(self, db: Session, token_id: int, user_id: int, commit: bool = True) -> bool:
+        """Clear `paused_at` with one conditional UPDATE. True only when this call resumed the token.
+
+        As with `pause_if_active`: a token that is not paused (any more), or
+        one that was revoked meanwhile, gives zero rows, so False means nothing
+        changed and there is nothing to audit. With `commit=False` the change
+        stays in the caller's transaction.
+        """
+        statement = (
+            update(ApiToken.__table__)
+            .where(
+                ApiToken.id == token_id,
+                ApiToken.user_id == user_id,
+                ApiToken.revoked_at.is_(None),
+                ApiToken.paused_at.is_not(None),
+            )
+            .values(paused_at=None)
+        )
+        resumed = db.execute(statement).rowcount == 1
+        if commit:
+            db.commit()
+        return resumed
 
 
 token_service = TokenService()
