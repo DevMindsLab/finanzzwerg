@@ -174,5 +174,8 @@ const stable = (value: TokenLimits | null): string =>
 /** Whether saving would change the stored overrides; an unparsable custom value counts as a change. */
 export function isLimitsDirty(draft: LimitsDraft, stored: TokenLimits | null): boolean {
   if (draftError(draft) !== null) return true;
-  return stable(overridesOf(draft)) !== stable(storedOverrides(stored));
+  // No stored override and no drafted one are the same state, whatever their shape.
+  const storedSide = storedOverrides(stored);
+  const normalised = Object.keys(storedSide).length === 0 ? null : storedSide;
+  return stable(overridesOf(draft)) !== stable(normalised);
 }

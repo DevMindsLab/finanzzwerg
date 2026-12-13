@@ -11,6 +11,7 @@ import Modal from "@/components/ui/Modal";
 import TokenCard from "@/components/agents/TokenCard";
 import TokenCreateForm from "@/components/agents/TokenCreateForm";
 import TokenRevealModal from "@/components/agents/TokenRevealModal";
+import ActivityLog from "@/components/agents/ActivityLog";
 
 export default function AgentsPage() {
   const { t } = useTranslation();
@@ -129,6 +130,8 @@ export default function AgentsPage() {
           </div>
         )}
       </section>
+
+      <ActivityLog tokens={tokens} />
 
       <Modal
         isOpen={showCreate}
