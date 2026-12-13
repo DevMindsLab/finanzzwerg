@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
+from app.models.category import Category
 from app.models.user import User
 from app.schemas.category import CategoryCreate, CategoryResponse, CategoryUpdate
 from app.services.agent_writes import (
@@ -20,6 +21,21 @@ from app.services.rule_service import rule_service
 from app.services.transaction_service import transaction_service
 
 router = APIRouter()
+
+
+def _deletable_category(db: Session, category_id: int, user_id: int) -> Category:
+    """The user's category if it can be deleted at all: 404 when there is none, 400 for a default one. An agent's
+    request calls this inside its transaction (agent_writes): the row it gets is the one committed when the write is
+    serialized, not one read before the request waited for the lock."""
+    cat = category_service.get_by_id(db, category_id, user_id)
+    if not cat:
+        raise HTTPException(status_code=404, detail="Category not found.")
+    if cat.is_default:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Default categories cannot be deleted.",
+        )
+    return cat
 
 
 @router.get(
@@ -122,21 +138,15 @@ def update_category(
     operation_id="categories_delete",
 )
 def delete_category(category_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
-    cat = category_service.get_by_id(db, category_id, ctx.user.id)
-    if not cat:
-        raise HTTPException(status_code=404, detail="Category not found.")
-    if cat.is_default:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Default categories cannot be deleted.",
-        )
     if ctx.actor == "user":
+        _deletable_category(db, category_id, ctx.user.id)
         category_service.delete(db, category_id, ctx.user.id)
         return
     # The delete reaches further than the category: its transactions go back to
     # the inbox, and the database removes its rules and its budget. Each of those
     # rows gets its own entry, next to the category's, so an undo can restore them.
     with agent_transaction(db, ctx) as session:
+        cat = _deletable_category(session, category_id, ctx.user.id)
         token = agent_token(session, ctx)
         check_delete(token)
         before = capture_category(cat)
@@ -145,7 +155,10 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
         budget = budget_service.get_by_category(session, category_id, ctx.user.id)
         removed_budgets = [(budget.id, capture_budget(budget))] if budget is not None else []
         check_daily_writes(session, ctx.token_id, token, 1 + len(unlinked) + len(removed) + len(removed_budgets))
-        category_service.delete(session, category_id, ctx.user.id)
+        # The category was looked up under the lock; the user can still delete it in between, here. A delete that
+        # deleted nothing is the 404 of a missing row, and writes no entry (the transaction rolls back).
+        if not category_service.delete(session, category_id, ctx.user.id):
+            raise HTTPException(status_code=404, detail="Category not found.")
         # The service's bulk UPDATE bypasses the identity map: expire and read the rows fresh.
         session.expire_all()
         after = {t.id: capture_transaction(t) for t in transaction_service.get_by_ids(session, [i for i, _ in unlinked], ctx.user.id)}

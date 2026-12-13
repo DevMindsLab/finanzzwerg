@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context, require_owned_category
+from app.models.budget import Budget
 from app.models.user import User
 from app.schemas.budget import BudgetCreate, BudgetResponse, BudgetUpdate
 from app.services.agent_writes import agent_token, agent_transaction, audit_rows, capture_budget
@@ -11,6 +12,15 @@ from app.services.limits_service import check_budget_change, check_daily_writes,
 from app.services.budget_service import budget_service
 
 router = APIRouter()
+
+
+def _owned_budget(db: Session, budget_id: int, user_id: int) -> Budget:
+    """The user's budget, or 404. An agent's request calls this inside its transaction (agent_writes): the row it
+    gets is the one committed when the write is serialized, not one read before the request waited for the lock."""
+    budget = budget_service.get_by_id(db, budget_id, user_id)
+    if not budget:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Budget not found.")
+    return budget
 
 
 @router.get(
@@ -72,14 +82,12 @@ def update_budget(
     db: Session = DB,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    budget = budget_service.get_by_id(db, budget_id, ctx.user.id)
-    if not budget:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Budget not found.")
     today = date.today()
     if ctx.actor == "user":
-        updated = budget_service.update(db, budget, data)
+        updated = budget_service.update(db, _owned_budget(db, budget_id, ctx.user.id), data)
     else:
         with agent_transaction(db, ctx) as session:
+            budget = _owned_budget(session, budget_id, ctx.user.id)
             check_budget_change(agent_token(session, ctx), budget.amount, data.amount)
             check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             before = capture_budget(budget)
@@ -96,13 +104,11 @@ def update_budget(
     operation_id="budgets_delete",
 )
 def delete_budget(budget_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
-    budget = budget_service.get_by_id(db, budget_id, ctx.user.id)
-    if not budget:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Budget not found.")
     if ctx.actor == "user":
-        budget_service.delete(db, budget)
+        budget_service.delete(db, _owned_budget(db, budget_id, ctx.user.id))
         return
     with agent_transaction(db, ctx) as session:
+        budget = _owned_budget(session, budget_id, ctx.user.id)
         token = agent_token(session, ctx)
         check_delete(token)
         check_daily_writes(session, ctx.token_id, token, 1)

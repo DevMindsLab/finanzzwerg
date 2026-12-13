@@ -8,19 +8,26 @@ one token run one after another and each counts the rows the last one
 committed. The capture helpers turn a row into plain data (amounts as decimal
 strings, dates as ISO) for the `before` and `after` of an entry: every field
 the API can set, plus what a restore of a deleted row needs.
+
+The routers read the row a write touches inside the transaction, after the
+lock, so that limits and before-states judge the row as it is committed when
+the write is serialized.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.api_token import ApiToken
 from app.services.audit_service import audit_service
+from app.services.token_service import has_valid_scopes
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -108,8 +115,13 @@ def agent_transaction(db: Session, ctx: AuthContext) -> Iterator[FlushOnlySessio
         raise
 
 
+def _refused(detail: str) -> HTTPException:
+    """The auth path's 401 (`app.api.deps._unauthorized`): its text and its header, for a token that stopped being valid."""
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail, headers={"WWW-Authenticate": "Bearer"})
+
+
 def lock_token(db: Session, ctx: AuthContext) -> ApiToken:
-    """The acting token's row, locked until this transaction ends, read as it is committed now.
+    """The acting token's row, locked until this transaction ends, read as it is committed now and judged again.
 
     `SELECT … FOR UPDATE` on that row: a second write of the same token waits
     here until the first one has committed or rolled back, and only then counts
@@ -120,14 +132,29 @@ def lock_token(db: Session, ctx: AuthContext) -> ApiToken:
     loaded before the request waited for the lock. Nothing of the request is
     pending on the row, since the `last_used_at` refresh of `token_service.verify`
     is committed there, before the handler starts.
+
+    The row is judged by the rules of the auth path (`token_service.verify`
+    and `get_auth_context`), since the request was authenticated before it
+    waited: revoked, expired, a tampered scopes column or gone answers 401
+    `Invalid or revoked token.`, paused 401 `Token is paused.` The exception
+    ends the transaction (`agent_transaction` rolls back): nothing is written
+    and nothing is counted.
     """
     if ctx.token_id is None:
         raise ValueError("Only an agent context with its token row has limits.")
     token = db.execute(
         select(ApiToken).where(ApiToken.id == ctx.token_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
-    if token is None:
-        raise ValueError("The row of the acting token is gone.")
+    invalid = (
+        token is None
+        or token.revoked_at is not None
+        or (token.expires_at is not None and token.expires_at <= datetime.now(timezone.utc))
+        or not has_valid_scopes(token.scopes)
+    )
+    if invalid:
+        raise _refused("Invalid or revoked token.")
+    if token.paused_at is not None:
+        raise _refused("Token is paused.")
     return token
 
 
