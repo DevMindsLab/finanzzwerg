@@ -152,5 +152,43 @@ class TokenService:
             db.commit()
         return revoked
 
+    def pause_if_active(self, db: Session, token_id: int, user_id: int, commit: bool = True) -> datetime | None:
+        """Pause the token with one conditional UPDATE: the `paused_at` written, or None when nothing was paused.
+
+        Only the request whose UPDATE finds `paused_at` NULL changes the row; a
+        repeat, or a concurrent request that got there first, gets zero rows, so
+        None tells it that it paused nothing and must not audit a second time.
+        None also for a token the user does not own. With `commit=False` the
+        change stays in the caller's transaction, to be committed with its audit
+        entry.
+        """
+        paused_at = datetime.now(timezone.utc)
+        statement = (
+            update(ApiToken.__table__)
+            .where(ApiToken.id == token_id, ApiToken.user_id == user_id, ApiToken.paused_at.is_(None))
+            .values(paused_at=paused_at)
+        )
+        paused = db.execute(statement).rowcount == 1
+        if commit:
+            db.commit()
+        return paused_at if paused else None
+
+    def resume_if_paused(self, db: Session, token_id: int, user_id: int, commit: bool = True) -> bool:
+        """Clear `paused_at` with one conditional UPDATE. True only when this call resumed the token.
+
+        As with `pause_if_active`: a token that is not paused (any more) gives
+        zero rows, so False means nothing changed and there is nothing to audit.
+        With `commit=False` the change stays in the caller's transaction.
+        """
+        statement = (
+            update(ApiToken.__table__)
+            .where(ApiToken.id == token_id, ApiToken.user_id == user_id, ApiToken.paused_at.is_not(None))
+            .values(paused_at=None)
+        )
+        resumed = db.execute(statement).rowcount == 1
+        if commit:
+            db.commit()
+        return resumed
+
 
 token_service = TokenService()

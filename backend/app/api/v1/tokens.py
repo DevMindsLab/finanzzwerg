@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
@@ -14,13 +16,31 @@ router = APIRouter()
 AVAILABLE_SCOPES = ["read"]
 
 
-def _state(token: ApiToken) -> dict:
-    """What an audit entry says about a token: its name, scopes and expiry, never anything secret."""
-    return {
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _state(token: ApiToken, *keys: str) -> dict:
+    """What an audit entry says about a token: the named fields, never anything secret.
+
+    Timestamps as ISO strings (or null). Without keys: name, scopes and expires_at,
+    the shape the create and revoke entries have.
+    """
+    fields = {
         "name": token.name,
         "scopes": token.scopes,
-        "expires_at": token.expires_at.isoformat() if token.expires_at else None,
+        "expires_at": _iso(token.expires_at),
+        "paused_at": _iso(token.paused_at),
     }
+    return {key: fields[key] for key in keys or ("name", "scopes", "expires_at")}
+
+
+def _owned_token(db: Session, token_id: int, user_id: int) -> ApiToken:
+    """One of the user's own tokens. Anybody else's answers like an unknown one, so existence does not leak."""
+    token = db.query(ApiToken).filter(ApiToken.id == token_id, ApiToken.user_id == user_id).first()
+    if token is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found.")
+    return token
 
 
 @router.post(
@@ -53,6 +73,42 @@ def list_tokens(db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
     return db.query(ApiToken).filter(ApiToken.user_id == ctx.user.id).order_by(ApiToken.id.desc()).all()
 
 
+@router.post(
+    "/{token_id}/pause",
+    response_model=TokenResponse,
+    summary="Pause an API token until it is resumed",
+    operation_id="tokens_pause",
+)
+def pause_token(token_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
+    token = _owned_token(db, token_id, ctx.user.id)
+    before = _state(token, "name", "scopes", "paused_at")
+    # As with the revoke: the conditional UPDATE decides who paused, not the read
+    # above, so only the request that changed the state audits, in the same
+    # transaction as the change. A repeat answers 200 and writes nothing.
+    paused_at = token_service.pause_if_active(db, token.id, ctx.user.id, commit=False)
+    if paused_at is not None:
+        after = {**before, "paused_at": paused_at.isoformat()}
+        audit_service.record(db, ctx, "token.pause", "token", token.id, before, after, request.state.request_id)
+        db.commit()
+    return token
+
+
+@router.post(
+    "/{token_id}/resume",
+    response_model=TokenResponse,
+    summary="Resume a paused API token",
+    operation_id="tokens_resume",
+)
+def resume_token(token_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
+    token = _owned_token(db, token_id, ctx.user.id)
+    before = _state(token, "name", "scopes", "paused_at")
+    if token_service.resume_if_paused(db, token.id, ctx.user.id, commit=False):
+        after = {**before, "paused_at": None}
+        audit_service.record(db, ctx, "token.resume", "token", token.id, before, after, request.state.request_id)
+        db.commit()
+    return token
+
+
 @router.delete(
     "/{token_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -60,9 +116,7 @@ def list_tokens(db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
     operation_id="tokens_revoke",
 )
 def revoke_token(token_id: int, request: Request, db: Session = DB, ctx: AuthContext = Depends(get_auth_context)):
-    token = db.query(ApiToken).filter(ApiToken.id == token_id, ApiToken.user_id == ctx.user.id).first()
-    if token is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found.")
+    token = _owned_token(db, token_id, ctx.user.id)
     # The conditional UPDATE decides who revoked, not the read above: a request
     # that finds the token revoked already (a second DELETE, or a concurrent one
     # that got there first) changes nothing, so there is nothing to audit either.

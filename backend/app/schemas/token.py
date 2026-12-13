@@ -30,6 +30,7 @@ class TokenResponse(BaseModel):
     last_used_at: datetime | None
     expires_at: datetime | None
     revoked_at: datetime | None
+    paused_at: datetime | None
 
     model_config = {"from_attributes": True}
 

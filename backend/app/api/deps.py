@@ -63,7 +63,8 @@ def get_auth_context(
     The stored scopes count only as a list of strings; anything else (a direct DB
     write) is an invalid token, never a 500 or access. So is a token row that is
     gone by the time it is read: its owner deleted the account on another
-    connection in the instant after the throttle write.
+    connection in the instant after the throttle write. A paused token is valid
+    but out of service: it answers 401 `Token is paused.` until resumed.
     """
     if credentials is None:
         raise _unauthorized("Not authenticated.")
@@ -72,10 +73,13 @@ def get_auth_context(
         row = token_service.verify(db, secret)
         try:
             scopes = None if row is None else row.scopes
+            paused = row is not None and row.paused_at is not None
         except ObjectDeletedError as exc:
             raise _unauthorized("Invalid or revoked token.") from exc
         if scopes is None or not has_valid_scopes(scopes):
             raise _unauthorized("Invalid or revoked token.")
+        if paused:
+            raise _unauthorized("Token is paused.")
         user = auth_service.get_by_id(db, row.user_id)
         if not user or not user.is_active:
             raise _unauthorized("User not found or inactive.")
