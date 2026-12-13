@@ -48,7 +48,17 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.database import engine  # noqa: E402
 from app.main import app  # noqa: E402
 
-TABLES = ("users", "categories", "transactions", "rules", "budgets", "import_jobs", "csv_presets")
+TABLES = (
+    "users",
+    "categories",
+    "transactions",
+    "rules",
+    "budgets",
+    "import_jobs",
+    "csv_presets",
+    "api_tokens",
+    "audit_log",
+)
 PASSWORD = "test-password-123"
 
 
