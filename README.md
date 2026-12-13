@@ -257,6 +257,40 @@ Just a tool that works.
 
 ---
 
+## Development
+
+### Backend tests
+
+The tests run the real API against a disposable PostgreSQL database whose name
+must end in `_test` (create it with UTF8, the default of the official image):
+
+```sql
+CREATE DATABASE finanzzwerg_test ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8' TEMPLATE template0;
+```
+
+```bash
+cd backend
+source .venv/bin/activate        # or: pip install into the environment of your choice
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+Run pytest from `backend/`, so `pytest.ini` and `backend/.env` are found. The
+database URL is `TEST_DATABASE_URL` if set, otherwise `DATABASE_URL` from
+`backend/.env` with `_test` appended. The harness refuses any other name: it
+drops and re-creates the `public` schema of that database, applies the real
+Alembic migrations and truncates all tables after every test.
+
+### Frontend
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+---
+
 ## License
 
 MIT
