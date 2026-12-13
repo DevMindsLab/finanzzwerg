@@ -85,6 +85,24 @@ def test_unknown_agent_token_is_401(client, make_user):
     assert response.headers["WWW-Authenticate"] == "Bearer"
 
 
+def test_missing_token_is_401(client, make_user):
+    make_user()
+    requests = [("get", f"{API}/transactions/", None), ("get", f"{API}/auth/me", None), ("post", f"{API}/categories/", {"name": "x"})]
+
+    for method, path, body in requests:
+        response = client.request(method.upper(), path, json=body)
+
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Not authenticated."
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+
+    # A header that is not a bearer credential counts as missing.
+    response = client.get(f"{API}/transactions/", headers={"Authorization": "Basic dXNlcjpwYXNz"})
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Not authenticated."
+
+
 def test_agent_token_cannot_reach_tokens(client, make_user, db):
     email, _ = make_user()
     secret = agent_token(db, email, EVERY_SCOPE)

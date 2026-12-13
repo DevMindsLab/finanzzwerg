@@ -12,7 +12,7 @@ from app.services.auth_service import auth_service
 from app.services.category_service import category_service
 from app.services.token_service import ALL_SCOPES, PREFIX, token_service
 
-_bearer = HTTPBearer()
+_bearer = HTTPBearer(auto_error=False)
 USER_SCOPES = frozenset(ALL_SCOPES)
 
 
@@ -54,10 +54,12 @@ def _unauthorized(detail: str) -> HTTPException:
 
 def get_auth_context(
     request: Request,
-    credentials: HTTPAuthorizationCredentials = Depends(_bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     db: Session = Depends(get_db),
 ) -> AuthContext:
     """Resolve the bearer credential: `fzw_…` is an agent token, anything else the session JWT."""
+    if credentials is None:
+        raise _unauthorized("Not authenticated.")
     secret = credentials.credentials
     if secret.startswith(PREFIX):
         row = token_service.verify(db, secret)
