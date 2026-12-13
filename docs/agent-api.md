@@ -1,6 +1,6 @@
 # Agent API guide
 
-For engineers wiring a script or an LLM agent to Finanzzwerg, and for the agent itself. The OpenAPI document is the reference for every field and parameter; this guide adds what it cannot express. Every statement here is backed by the code under `backend/app` (the file is named where it matters). Milestone names (M1, M3) follow the project plan.
+For engineers wiring a script or an LLM agent to Finanzzwerg, and for the agent itself. The OpenAPI document is the reference for every field and parameter; this guide adds what it cannot express. Every statement here is backed by the code under `backend/app` (the file is named where it matters). Agent permissions roll out in milestones: **M1 (current) is read-only**; later milestones add proposals (M3) and scoped writes.
 
 ## 1. Overview
 
@@ -11,7 +11,7 @@ Finanzzwerg is a self-hosted personal finance tracker: CSV imports become transa
 | Base path | `/api/v1` |
 | OpenAPI 3.1 document | `/api/openapi.json` |
 | Swagger UI, ReDoc | `/api/docs`, `/api/redoc` |
-| Health | `GET /health` → `{"status": "ok", "version": "0.3.1"}` |
+| Health | `GET /health` → `{"status": "ok", "version": "<app version>"}` |
 
 The document, both UIs and `/health` need no credential; everything else does. Request and response bodies are JSON in UTF-8; the only non-JSON response is the CSV export. Amounts, dates and ids follow section 4.
 
