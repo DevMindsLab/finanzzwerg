@@ -26,7 +26,8 @@ class IdempotencyKey(Base):
     )
     key: Mapped[str] = mapped_column(String(128), nullable=False)
     request_hash: Mapped[str] = mapped_column(String(64), nullable=False)  # sha256 of the request body
-    response_status: Mapped[int] = mapped_column(Integer, nullable=False)
+    # NULL while the request is running: the row is written with the change, the answer afterwards.
+    response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     response_body: Mapped[dict | list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
