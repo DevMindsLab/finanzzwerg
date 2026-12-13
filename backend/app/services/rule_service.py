@@ -8,7 +8,9 @@ Matching order:
 Supported match types:
   - SUBSTRING: case-insensitive substring search
   - EXACT:     case-insensitive full-string comparison
-  - REGEX:     full Python regex match against description, bounded by REGEX_TIMEOUT_SECONDS
+  - REGEX:     case-insensitive regex search anywhere in the description
+               (pattern.search, not a full match), each attempt bounded by
+               REGEX_TIMEOUT_SECONDS
 """
 
 import logging
