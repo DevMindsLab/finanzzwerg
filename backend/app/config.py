@@ -27,3 +27,15 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# Limits for the self-directed writes of an agent token. A token's `limits`
+# override them key by key; an explicit null removes that limit on purpose.
+AGENT_LIMITS: dict = {
+    "max_bulk": 500,  # transactions in one bulk action
+    "budget_max_change_pct": 20,  # percent of the old budget, per action
+    "budget_max_change_abs": "200.00",  # or this absolute amount per action
+    "daily_writes": 2000,  # audited write rows per token and day
+    "allow_delete": False,  # DELETE on transactions, categories, rules, budgets
+}
+# Requests an agent token may make per minute; above that it answers 429 with Retry-After.
+AGENT_RATE_LIMIT_PER_MINUTE = 120
