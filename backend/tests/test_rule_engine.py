@@ -221,22 +221,17 @@ def _warnings(caplog) -> list:
     return [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
-@pytest.fixture
-def engine_logger(monkeypatch) -> logging.Logger:
-    """The harness runs Alembic's fileConfig after importing the app, which disables the app loggers."""
-    logger = logging.getLogger("app.services.rule_service")
-    monkeypatch.setattr(logger, "disabled", False)
-    return logger
+ENGINE_LOGGER_NAME = "app.services.rule_service"
 
 
-def test_regex_timeout_is_logged_once_per_rule(client, make_user, caplog, engine_logger):
+def test_regex_timeout_is_logged_once_per_rule(client, make_user, caplog):
     _, token = make_user()
     category_id = create_category(client, token, "Streaming")["id"]
     upload_csv(client, token, [[f"2026-11-0{day}", "-9.99", "a" * 40 + "b"] for day in (1, 2, 3)])
     _create_rule(client, token, category_id, pattern=r"(a|aa)+$", match_type="regex")
     caplog.clear()
 
-    with caplog.at_level(logging.WARNING, logger=engine_logger.name):
+    with caplog.at_level(logging.WARNING, logger=ENGINE_LOGGER_NAME):
         response = client.post(f"{API}/rules/apply", headers=auth(token))
 
     assert response.json() == {"categorized": 0}
@@ -245,14 +240,14 @@ def test_regex_timeout_is_logged_once_per_rule(client, make_user, caplog, engine
     assert "(a|aa)+$" in warnings[0].getMessage()
 
 
-def test_legacy_invalid_regex_rule_is_skipped_and_logged_once(client, make_user, caplog, engine_logger):
+def test_legacy_invalid_regex_rule_is_skipped_and_logged_once(client, make_user, caplog):
     email, token = make_user()
     category_id = create_category(client, token, "Streaming")["id"]
     upload_csv(client, token, [["2026-11-03", "-9.99", "coffee"], ["2026-11-04", "-9.99", "tea"], ["2026-11-05", "-9.99", "cake"]])
     _insert_legacy_regex_rule(email, category_id, "(")
     caplog.clear()
 
-    with caplog.at_level(logging.WARNING, logger=engine_logger.name):
+    with caplog.at_level(logging.WARNING, logger=ENGINE_LOGGER_NAME):
         response = client.post(f"{API}/rules/apply", headers=auth(token))
 
     assert response.status_code == 200
