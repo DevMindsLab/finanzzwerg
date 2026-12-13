@@ -18,6 +18,7 @@ API = "/api/v1"
 PASSWORD = "test-password-123"  # what conftest's make_user registers with
 TOKEN_FIELDS = {
     "id", "name", "prefix", "scopes", "created_at", "last_used_at", "expires_at", "revoked_at", "paused_at",
+    "limits", "effective_limits",
 }
 EVERY_SCOPE = [
     "read",

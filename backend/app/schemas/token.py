@@ -1,11 +1,39 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, Field, StrictInt, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, WithJsonSchema, computed_field
+
+from app.services.limits_service import effective_limits
 
 # Stripped before the length is measured: a name of blanks is refused, and one
 # of 100 characters is still accepted with spaces around it.
 TokenName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class TokenLimits(BaseModel):
+    """The limits a token may override, as the document names them: every key optional, null removes the limit.
+
+    The request body does not validate through this model (see TokenLimitsBody):
+    the router hands the raw input to limits_service.validate_limits, whose
+    message then is the 422, a plain string like the scope refusals. Validating
+    here would let pydantic refuse an unknown key with its own text first.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_bulk: StrictInt | None = Field(default=None, ge=1)
+    budget_max_change_pct: float | None = Field(default=None, ge=0)
+    budget_max_change_abs: str | float | None = Field(default=None, description="A decimal string or a number, 0 or more.")
+    daily_writes: StrictInt | None = Field(default=None, ge=0)
+    allow_delete: StrictBool | None = None
+
+
+# The body's `limits`: a plain object or null for pydantic, documented with the keys and rules above.
+TokenLimitsBody = Annotated[
+    dict | None,
+    Field(default=None, description="Overrides of the default limits; a null value removes that limit."),
+    WithJsonSchema({"anyOf": [TokenLimits.model_json_schema(), {"type": "null"}], "default": None}),
+]
 
 
 class TokenCreate(BaseModel):
@@ -16,6 +44,7 @@ class TokenCreate(BaseModel):
     # Strict on purpose: a client sends an integer or leaves the field out, and
     # "5", 5.0 or true are refused instead of being read as 5.
     expires_in_days: StrictInt | None = Field(default=None, ge=1, le=3650)  # None: never expires
+    limits: TokenLimitsBody  # None: the defaults from config
     password: str
 
 
@@ -31,6 +60,13 @@ class TokenResponse(BaseModel):
     expires_at: datetime | None
     revoked_at: datetime | None
     paused_at: datetime | None
+    limits: dict | None  # the stored overrides; None or a missing key means the default
+
+    @computed_field  # not stored: derived from the overrides above and the defaults, so the two can never disagree
+    @property
+    def effective_limits(self) -> dict:
+        """The limits that apply to the token: its overrides merged with the defaults from config."""
+        return effective_limits(self)
 
     model_config = {"from_attributes": True}
 

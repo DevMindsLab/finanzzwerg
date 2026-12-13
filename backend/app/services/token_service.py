@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models.api_token import ApiToken
+from app.services.limits_service import validate_limits
 
 PREFIX = "fzw_"
 ALL_SCOPES = ("read", "propose", "write:transactions", "write:rules", "write:categories", "write:budgets", "write:imports")
@@ -46,12 +47,21 @@ def has_valid_scopes(value: object) -> bool:
 
 class TokenService:
     def create(
-        self, db: Session, user_id: int, name: str, scopes: list[str], expires_in_days: int | None, commit: bool = True
+        self,
+        db: Session,
+        user_id: int,
+        name: str,
+        scopes: list[str],
+        expires_in_days: int | None,
+        limits: dict | None = None,
+        commit: bool = True,
     ) -> tuple[ApiToken, str]:
         """Store a new token and return it together with its secret (the only time it exists).
 
-        With `commit=False` the row is only flushed: it stays in the caller's
-        transaction, which can then commit it together with its audit entry.
+        `limits` is validated here as well, so nothing but the storable form
+        limits_service returns is ever written, whoever calls. With `commit=False`
+        the row is only flushed: it stays in the caller's transaction, which can
+        then commit it together with its audit entry.
         """
         if expires_in_days is not None and expires_in_days < 1:
             raise ValueError(f"expires_in_days must be 1 or more, got {expires_in_days} (None means never).")
@@ -63,6 +73,7 @@ class TokenService:
             prefix=secret[:8],
             scopes=normalize_scopes(scopes),
             expires_at=datetime.now(timezone.utc) + timedelta(days=expires_in_days) if expires_in_days else None,
+            limits=validate_limits(limits),
         )
         db.add(token)
         if commit:

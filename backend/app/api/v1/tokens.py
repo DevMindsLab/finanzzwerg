@@ -8,6 +8,7 @@ from app.core.security import verify_password
 from app.models.api_token import ApiToken
 from app.schemas.token import TokenCreate, TokenCreatedResponse, TokenResponse
 from app.services.audit_service import audit_service
+from app.services.limits_service import validate_limits
 from app.services.token_service import normalize_scopes, token_service
 
 router = APIRouter()
@@ -43,6 +44,14 @@ def _owned_token(db: Session, token_id: int, user_id: int) -> ApiToken:
     return token
 
 
+def _checked_limits(value: dict | None) -> dict | None:
+    """The storable form of the limits a client sends. limits_service judges them; its message is the 422, like the scopes."""
+    try:
+        return validate_limits(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+
 @router.post(
     "/",
     response_model=TokenCreatedResponse,
@@ -62,7 +71,9 @@ def create_token(data: TokenCreate, request: Request, db: Session = DB, ctx: Aut
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Only the read scope is available so far."
         )
     # One transaction for the token and its audit entry: the service only flushes, the commit below is for both.
-    token, secret = token_service.create(db, ctx.user.id, data.name, scopes, data.expires_in_days, commit=False)
+    token, secret = token_service.create(
+        db, ctx.user.id, data.name, scopes, data.expires_in_days, limits=_checked_limits(data.limits), commit=False
+    )
     audit_service.record(db, ctx, "token.create", "token", token.id, None, _state(token), request.state.request_id)
     db.commit()
     return TokenCreatedResponse(**TokenResponse.model_validate(token).model_dump(), token=secret)

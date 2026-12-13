@@ -217,6 +217,17 @@ def test_create_refuses_scopes_without_read(db, user):
     assert db.query(ApiToken).count() == 0
 
 
+def test_create_stores_limits_in_the_services_form_and_refuses_the_rest(db, user):
+    """Whoever calls the service, only what limits_service returns is written."""
+    token, _ = token_service.create(db, user.id, "cli", ["read"], None, limits={"max_bulk": 7, "budget_max_change_abs": "10"})
+
+    assert token.limits == {"max_bulk": 7, "budget_max_change_abs": "10.00"}
+    with pytest.raises(ValueError, match="Unknown limit"):
+        token_service.create(db, user.id, "cli", ["read"], None, limits={"nope": 1})
+
+    assert db.query(ApiToken).count() == 1
+
+
 def test_revoke_leaves_other_users_tokens_alone(db, user):
     other = auth_service.register(db, UserRegister(email="other@example.com", password=PASSWORD))
     token, secret = token_service.create(db, user.id, "cli", ["read"], None)
