@@ -176,3 +176,30 @@ def test_migration_008_round_trip():
         assert unique == {"api_token_id", "key"}
         foreign_keys = {(fk["referred_table"], fk["options"].get("ondelete")) for fk in inspector.get_foreign_keys("idempotency_keys")}
         assert foreign_keys == {("users", "CASCADE"), ("api_tokens", "CASCADE")}
+
+
+def test_migration_009_round_trip():
+    """Downgrade to 008 drops the undo markers and demands a stored status; head restores both."""
+    _truncate_everything()
+    command.downgrade(_alembic_config(), "008")
+    try:
+        with engine.connect() as conn:
+            inspector = sa.inspect(conn)
+            audit_columns = {column["name"]: column for column in inspector.get_columns("audit_log")}
+            assert "undone_at" not in audit_columns and "undone_by_entry_id" not in audit_columns
+            status = {column["name"]: column for column in inspector.get_columns("idempotency_keys")}
+            assert status["response_status"]["nullable"] is False
+    finally:
+        _truncate_everything()
+        command.upgrade(_alembic_config(), "head")
+
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        audit_columns = {column["name"]: column for column in inspector.get_columns("audit_log")}
+        assert audit_columns["undone_at"]["nullable"] and audit_columns["undone_by_entry_id"]["nullable"]
+        self_reference = [fk for fk in inspector.get_foreign_keys("audit_log") if fk["referred_table"] == "audit_log"]
+        assert {tuple(fk["constrained_columns"]) for fk in self_reference} == {("undone_by_entry_id",)}
+        assert self_reference[0]["options"]["ondelete"] == "SET NULL"
+        status = {column["name"]: column for column in inspector.get_columns("idempotency_keys")}
+        assert status["response_status"]["nullable"] is True
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "009"
