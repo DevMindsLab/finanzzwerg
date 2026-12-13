@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from app.models.transaction import TransactionStatus
 from app.schemas.category import CategoryResponse
+from app.schemas.guards import reject_nulls
 
 
 class TransactionBase(BaseModel):
@@ -27,6 +28,9 @@ class TransactionUpdate(BaseModel):
     description: str | None = Field(default=None, min_length=1, max_length=500)
     category_id: int | None = None
     status: TransactionStatus | None = None
+
+    # category_id is nullable: null unlinks the transaction from its category.
+    _required_fields = reject_nulls("date", "amount", "description", "status")
 
 
 class TransactionCategorize(BaseModel):

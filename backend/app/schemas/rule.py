@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.models.rule import MatchType
 from app.schemas.category import CategoryResponse
+from app.schemas.guards import reject_nulls
 from app.services.regex_guard import ensure_compilable
 
 # Which transactions the rules are applied to after a rule write or on POST /rules/apply:
@@ -43,6 +44,8 @@ class RuleUpdate(BaseModel):
     category_id: int | None = None
     is_active: bool | None = None
     priority: int | None = Field(default=None, ge=0)
+
+    _required_fields = reject_nulls("name", "pattern", "match_type", "category_id", "is_active", "priority")
 
     @model_validator(mode="after")
     def _regex_pattern_must_compile(self) -> "RuleUpdate":

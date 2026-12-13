@@ -4,6 +4,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.models.import_job import ImportJobStatus
+from app.schemas.guards import reject_nulls
 
 
 class CSVProfile(BaseModel):
@@ -58,6 +59,8 @@ class CSVPresetCreate(BaseModel):
 class CSVPresetUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     profile: CSVProfile | None = None
+
+    _required_fields = reject_nulls("name", "profile")
 
 
 class CSVPresetResponse(BaseModel):

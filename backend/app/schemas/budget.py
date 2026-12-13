@@ -4,6 +4,7 @@ from decimal import Decimal
 from pydantic import BaseModel, Field
 
 from app.schemas.category import CategoryResponse
+from app.schemas.guards import reject_nulls
 
 
 class BudgetCreate(BaseModel):
@@ -12,7 +13,9 @@ class BudgetCreate(BaseModel):
 
 
 class BudgetUpdate(BaseModel):
-    amount: Decimal = Field(..., gt=0, decimal_places=2)
+    amount: Decimal | None = Field(..., gt=0, decimal_places=2)
+
+    _required_fields = reject_nulls("amount")
 
 
 class BudgetResponse(BaseModel):

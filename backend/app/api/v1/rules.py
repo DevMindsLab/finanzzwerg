@@ -58,10 +58,7 @@ def update_rule(
     db: Session = DB,
     current_user: User = CurrentUser,
 ):
-    if "category_id" in data.model_fields_set and data.category_id is None:
-        # NOT NULL column: answer 422 instead of letting the flush fail with 500
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="category_id cannot be null.")
-    if data.category_id is not None:
+    if "category_id" in data.model_fields_set and data.category_id is not None:
         require_owned_category(db, data.category_id, current_user.id)
     try:
         rule = rule_service.update(db, rule_id, data, current_user.id)
