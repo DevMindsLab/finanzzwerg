@@ -13,7 +13,7 @@ REQUEST_ID = "agent-run-0001"
 
 
 def agent(db, email: str, scopes: list[str] = WRITE_ALL, limits: dict | None = None) -> SimpleNamespace:
-    """A token minted through the service (the endpoint grants only read so far), with optional limits."""
+    """A token minted through the service, with the scopes the endpoint grants since M2 (read and the write scopes) and optional limits."""
     user = auth_service.get_by_email(db, email)
     token, secret = token_service.create(db, user.id, "test agent", scopes, None)
     if limits is not None:

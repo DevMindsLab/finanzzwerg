@@ -7,10 +7,11 @@ from app.models import ApiToken, AuditLog
 from app.services.audit_service import audit_service
 from app.services.auth_service import auth_service
 from app.services.token_service import token_service
-from helpers import auth
+from helpers import auth, create_category
 
 API = "/api/v1"
 PASSWORD = "test-password-123"  # what conftest's make_user registers with
+PROPOSE_REFUSAL = "The propose scope is not available before milestone M3."
 EVERY_SCOPE = [
     "read",
     "propose",
@@ -80,8 +81,8 @@ def test_rename(client, make_user, db):
     "scopes, expected",
     [
         (["read", "read"], ["read"]),
-        (["read", "write:rules"], "Only the read scope is available so far."),
-        (["propose", "read"], "Only the read scope is available so far."),
+        (["read", "write:rules"], ["read", "write:rules"]),
+        (["propose", "read"], PROPOSE_REFUSAL),
         (["write:rules"], "Every token needs the 'read' scope."),
         (["read", "write:unknown"], "Unknown scopes: write:unknown."),
     ],
@@ -96,11 +97,64 @@ def test_scopes_are_validated_as_on_create(client, make_user, db, scopes, expect
     if isinstance(expected, list):
         assert response.status_code == 200, response.text
         assert response.json()["scopes"] == expected
+        assert db.query(ApiToken).one().scopes == expected
     else:
         assert response.status_code == 422, response.text
         assert response.json()["detail"] == expected
         assert listed(client, jwt)[0]["scopes"] == ["read"]
         assert update_entries(db) == []  # refused means nothing changed, so nothing to audit
+
+
+def test_update_to_a_write_scope_is_audited_and_unlocks_the_guard_at_once(client, make_user, db):
+    """The scopes are judged per request off the stored row: the same secret is refused before the change and
+    allowed after it, for the scope granted and for no other; the audit row names both sets."""
+    _, jwt = make_user()
+    food = create_category(client, jwt, "Food")
+    token = created(client, jwt)
+    secret = token["token"]
+    rule = {"name": "r", "pattern": "cof", "category_id": food["id"]}
+    assert client.post(f"{API}/categories/", headers=auth(secret), json={"name": "Agent attempt"}).status_code == 403
+
+    granted = update(client, jwt, token["id"], {"scopes": ["write:categories", "read"]}, headers={"X-Request-ID": "req-scopes-0001"})
+
+    assert granted.status_code == 200, granted.text
+    assert granted.json()["scopes"] == ["read", "write:categories"]
+    assert "token" not in granted.json()  # the secret is not shown again; the old one stays valid
+    made = client.post(f"{API}/categories/", headers=auth(secret), json={"name": "Agent made"})
+    assert made.status_code == 201, made.text
+    refused = client.post(f"{API}/rules/", headers=auth(secret), json=rule)
+    assert (refused.status_code, refused.json()["detail"]) == (403, "Token lacks scope 'write:rules'.")
+    entry = update_entries(db)[0]
+    assert (entry.before, entry.after) == (
+        {"name": "cli", "scopes": ["read"], "limits": None},
+        {"name": "cli", "scopes": ["read", "write:categories"], "limits": None},
+    )
+    assert entry.request_id == "req-scopes-0001"
+
+    # Taken away again: the same secret is refused from here on, and the row says so.
+    taken = update(client, jwt, token["id"], {"scopes": ["read"]}, headers={"X-Request-ID": "req-scopes-0002"})
+
+    assert taken.status_code == 200, taken.text
+    assert client.post(f"{API}/categories/", headers=auth(secret), json={"name": "Again"}).status_code == 403
+    granted_state = {"name": "cli", "scopes": ["read", "write:categories"], "limits": None}
+    read_state = {"name": "cli", "scopes": ["read"], "limits": None}
+    assert [(e.before, e.after, e.request_id) for e in update_entries(db)] == [
+        (read_state, granted_state, "req-scopes-0001"),
+        (granted_state, read_state, "req-scopes-0002"),
+    ]
+    assert [e.action for e in db.query(AuditLog).order_by(AuditLog.id).all()] == ["token.create", "token.update", "category.create", "token.update"]
+
+
+def test_every_write_scope_can_be_set_in_one_update(client, make_user, db):
+    _, jwt = make_user()
+    token = created(client, jwt, scopes=["read", "write:rules"])
+    every = ["write:imports", "read", "write:budgets", "write:categories", "write:transactions", "write:rules"]
+
+    response = update(client, jwt, token["id"], {"scopes": every})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["scopes"] == sorted(every)
+    assert update_entries(db)[0].after == {"name": "cli", "scopes": sorted(every), "limits": None}
 
 
 def test_empty_scopes_are_a_request_validation_error(client, make_user):
