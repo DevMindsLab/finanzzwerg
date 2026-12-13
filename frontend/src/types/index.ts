@@ -67,18 +67,103 @@ export interface ApiToken {
   last_used_at: string | null;
   expires_at: string | null;
   revoked_at: string | null;
+  /** Set while the token is paused: it gets no access until it is resumed. */
+  paused_at: string | null;
+  /** The stored overrides of the default limits: null or a missing key means the default. */
+  limits: TokenLimits | null;
+  /** The limits in force: the overrides merged with the defaults. null means no limit; allow_delete false refuses deletes. */
+  effective_limits: EffectiveTokenLimits;
+}
+
+/** The limits a token may override, as the API names them. */
+export type TokenLimitKey =
+  | "max_bulk"
+  | "budget_max_change_pct"
+  | "budget_max_change_abs"
+  | "daily_writes"
+  | "allow_delete";
+
+/** Overrides of the default limits. Every key is optional; a stored null removes that limit. */
+export interface TokenLimits {
+  max_bulk?: number | null;
+  budget_max_change_pct?: number | null;
+  /** A plain decimal string with two places, e.g. "200.00" */
+  budget_max_change_abs?: string | null;
+  daily_writes?: number | null;
+  allow_delete?: boolean | null;
+}
+
+/** The limits in force: all five keys, resolved. */
+export interface EffectiveTokenLimits {
+  max_bulk: number | null;
+  budget_max_change_pct: number | null;
+  budget_max_change_abs: string | null;
+  daily_writes: number | null;
+  allow_delete: boolean | null;
 }
 
 export interface ApiTokenCreate {
   name: string;
   scopes: string[];
   expires_in_days: number | null;
+  /** Omitted: the defaults apply. */
+  limits?: TokenLimits | null;
   password: string;
+}
+
+/** Body of PATCH /tokens/:id: only what was sent changes. `limits: null` resets every limit to the default; an object replaces the stored overrides as a whole. */
+export interface ApiTokenUpdate {
+  name?: string;
+  scopes?: string[];
+  limits?: TokenLimits | null;
 }
 
 /** Response of POST /tokens/ — carries the secret exactly once. Never persist it. */
 export interface ApiTokenCreated extends ApiToken {
   token: string;
+}
+
+// ── Audit log ────────────────────────────────────────────────────────────────
+
+export type AuditActor = "user" | "agent";
+
+/** An entry as the server sends it. `undone` and `undoable` are not sent by every version of the server. */
+export interface AuditEntryResponse {
+  id: number;
+  actor: AuditActor;
+  api_token_id: number | null;
+  /** e.g. "transaction.categorize", "rule.create", "token.create" */
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  /** The entries of one request share their request id and their created_at. */
+  request_id: string | null;
+  created_at: string;
+  undone?: boolean;
+  undoable?: boolean;
+}
+
+/** An entry as the page reads it: a missing undo flag counts as false. */
+export interface AuditEntry extends Omit<AuditEntryResponse, "undone" | "undoable"> {
+  undone: boolean;
+  undoable: boolean;
+}
+
+export interface AuditListParams {
+  /** 1 to 500, the server's default is 100 */
+  limit?: number;
+  /** Only entries older than this entry id */
+  before_id?: number;
+  actor?: AuditActor;
+  api_token_id?: number;
+}
+
+/** Answer of the two undo routes: how many entries were undone and how many were skipped. */
+export interface UndoResult {
+  undone: number;
+  skipped: number;
 }
 
 export interface TransactionCreate {
