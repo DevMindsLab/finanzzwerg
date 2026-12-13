@@ -48,23 +48,29 @@ async def replayed_answer(request: Request, exc: IdempotentReplay) -> Response:
 
 
 class IdempotencyMiddleware:
-    """The `Idempotency-Key` of an agent's write (idempotency_service): the hash of the request before the app runs,
-    the stored answer after it.
+    """The `Idempotency-Key` of an agent's write (idempotency_service): the hash of the request before the app runs, in the
+    threadpool; the stored answer as soon as the last of its bytes was sent.
 
     Pure ASGI. A write that carries the header has its body read here as a whole and hashed (method, path
-    with query string, body — a multipart body by its parts, never by its boundary, `hashed_body`); the key and
-    the hash are left on `request.state` for `get_auth_context`, which judges the key for an agent and ignores
-    it for a user session. Everything else — no header, a read — passes through untouched, and the app then
-    reads the body from the buffer instead of the server. The body limit wraps this middleware: the bytes it
-    reads here are counted there, and a body over the limit is refused as before.
+    with query string, body — a multipart body by its parts, never by its boundary, `hashed_body`), in the
+    threadpool (`_hash_the_request`): the hashing is CPU work in proportion to the body's size, and the event
+    loop keeps answering other requests meanwhile. The key and the hash are left on `request.state` for
+    `get_auth_context`, which judges the key for an agent and ignores it for a user session. Everything else —
+    no header, a read — passes through untouched, and the app then reads the body from the buffer instead of
+    the server. The body limit wraps this middleware: the bytes it reads here are counted there, and a body
+    over the limit is refused as before.
 
-    Once the route answered, the request whose transaction committed the key row ends it: a 2xx stores status and
-    JSON body, a 4xx releases the key (the route refused after its transaction, nothing was written); anything else
-    leaves the row as it is. A request that was rolled back owns no row (`agent_transaction` hands the row over only
-    after its commit), whatever it answered. This runs after the answer was sent, in a session of its own and off
-    the event loop; a failure is logged and never shown to the client. Only what the framework answers inside this
-    middleware passes here: an `ApiError` (a limit, the rate limit, the key's own refusals) is answered by the error
-    middleware outside, and never ends a row.
+    The request whose transaction committed the key row ends it as soon as the last of its answer's bytes was sent
+    to the server: a 2xx stores status and JSON body, a 4xx releases the key (the route refused after its
+    transaction, nothing was written); anything else leaves the row as it is. Not after the app call returned:
+    that awaits the background tasks (an upload's import, which can take long or die) and never returns for a
+    request that died in them — the answer is out and the transaction committed by the time of the last byte,
+    and a retry during a long import must replay it, not get 409. A response body ends one time; the row is
+    ended exactly once. A request that was rolled back owns no row (`agent_transaction` hands the row over
+    only after its commit), whatever it answered. This runs in a session of its own and off the event loop; a
+    failure is logged and never shown to the client, whose answer is out already. Only what the framework
+    answers inside this middleware passes here: an `ApiError` (a limit, the rate limit, the key's own refusals)
+    is answered by the error middleware outside, and never ends a row.
 
     Innermost own middleware: its exceptions (422 of the key, 409 in progress) unwind to the error
     middleware, and the replay answer of the exception handler passes back through it.
@@ -90,18 +96,21 @@ class IdempotencyMiddleware:
             if message["type"] == "http.disconnect" or not message.get("more_body", False):
                 break
         request.state.idempotency_key = key
-        request.state.idempotency_hash = request_hash(
+        chunks = [message.get("body", b"") for message in messages if message["type"] == "http.request"]
+        # The hashing is CPU work in proportion to the body's size (tens of milliseconds for a large upload): off the
+        # event loop, which keeps answering other requests meanwhile.
+        request.state.idempotency_hash = await run_in_threadpool(
+            _hash_the_request,
             scope["method"],
             scope["path"],
             scope["query_string"],
-            hashed_body(
-                request.headers.get("content-type"),
-                b"".join(message.get("body", b"") for message in messages if message["type"] == "http.request"),
-            ),
+            request.headers.get("content-type"),
+            chunks,
         )
         buffered = list(messages)
         status: int | None = None
         body = bytearray()
+        ended = False
 
         async def buffered_receive() -> Message:
             """The body as it arrived, once; from then on whatever the server says (a disconnect)."""
@@ -110,15 +119,24 @@ class IdempotencyMiddleware:
             return await receive()
 
         async def capturing_send(message: Message) -> None:
-            nonlocal status
+            nonlocal status, ended
             if message["type"] == "http.response.start":
                 status = message["status"]
             elif message["type"] == "http.response.body":
                 body.extend(message.get("body", b""))
             await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                # The answer is out — its last bytes went to the server —, so the key row is ended here and now: the
+                # route's transaction committed before the answer, and what the app still does after this point (the
+                # background import of an upload, which can take long or die) must not hold the stored answer back.
+                # Exactly once: a response body ends one time, and `ended` keeps the call after the app returned from
+                # repeating it.
+                ended = True
+                await self._end_the_key(request, status, bytes(body))
 
         await self.app(scope, buffered_receive, capturing_send)
-        await self._end_the_key(request, status, bytes(body))
+        if not ended:
+            await self._end_the_key(request, status, bytes(body))
 
     async def _end_the_key(self, request: Request, status: int | None, body: bytes) -> None:
         """Store the answer of the request that owns the key row, or release the key on a refusal."""
@@ -142,6 +160,13 @@ class IdempotencyMiddleware:
                 request.state.request_id,
                 verb,
             )
+
+
+def _hash_the_request(method: str, path: str, query: bytes, content_type: str | None, chunks: list[bytes]) -> str:
+    """The hash of a keyed write: the body's chunks joined, a multipart body parsed into its parts, the bytes built
+    and sha256'd (`request_hash`, `hashed_body`). Pure, and CPU work in proportion to the body's size, so the middleware
+    runs it in the threadpool."""
+    return request_hash(method, path, query, hashed_body(content_type, b"".join(chunks)))
 
 
 def _end_the_key(end, claim: IdempotencyClaim) -> None:

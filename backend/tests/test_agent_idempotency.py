@@ -26,6 +26,7 @@ from idem_helpers import (
 )
 from lock_helpers import TIMEOUT, a_held_after_its_count, request_in_thread
 
+from app.api.v1 import imports
 from app.services.idempotency_service import IdempotencyService
 from app.services.rate_limit_service import RateLimiter
 from app.services.transaction_service import transaction_service
@@ -721,6 +722,84 @@ def test_the_same_upload_twice_with_the_same_key_starts_one_import_and_replays_i
     assert actions(db, writer.token.id) == ["import.start"]
     row, = keys(db, writer.token.id)
     assert (row.response_status, row.response_body) == (202, first.json())
+
+
+def test_the_answer_of_an_upload_is_stored_once_its_last_byte_was_sent_not_after_the_background_import(
+    client, make_user, db, monkeypatch
+):
+    """The 202 is stored as soon as the last of its bytes went out — its transaction is committed by then —, not after
+    the app call returned, which awaits the background import: the import is held here, and the row holds the answer
+    already, so a retry with the key during the import replays the 202 instead of 409 `idempotency_in_progress`. Before:
+    the storing waited for the import, and a long one kept the key answering 409."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+    importing = threading.Event()
+    release_import = threading.Event()
+    real_import = imports._run_import
+
+    def slow_import(job_id, content):
+        importing.set()
+        assert release_import.wait(TIMEOUT), "the import was never released"
+        real_import(job_id, content)
+
+    monkeypatch.setattr(imports, "_run_import", slow_import)
+    stores = []
+    real_store = IdempotencyService.store
+
+    def counting_store(self, session, claim, status_code, body):
+        stores.append(claim.key)
+        real_store(self, session, claim, status_code, body)
+
+    monkeypatch.setattr(IdempotencyService, "store", counting_store)  # ended exactly once per request, the replay not at all
+    first_thread, first = request_in_thread(lambda: _upload(client, writer))
+    try:
+        assert importing.wait(TIMEOUT), "the upload never reached its import"
+        row, = keys(db, writer.token.id)
+        stored_during_the_import = (row.response_status, row.response_body)
+        second = _upload(client, writer, request_id="agent-run-0002")
+    finally:
+        release_import.set()
+    first_thread.join(TIMEOUT)
+    assert not first_thread.is_alive(), "the upload did not finish"
+
+    response = first["response"]
+    assert response.status_code == 202, response.text
+    assert REPLAYED not in response.headers
+    assert stored_during_the_import == (202, response.json())
+    assert second.status_code == 202, second.text
+    assert second.content == response.content
+    assert second.headers[REPLAYED] == "true" and second.headers["X-Request-ID"] == "agent-run-0002"
+    assert [job["id"] for job in client.get(f"{API}/imports/", headers=auth(jwt)).json()] == [response.json()["id"]]
+    assert [t["description"] for t in list_transactions(client, jwt)] == ["Supermarkt"]  # the import ran once, once let go
+    assert actions(db, writer.token.id) == ["import.start"]
+    assert stores == [KEY]  # stored once, before the import; the replay stored nothing
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (202, response.json())
+
+
+def test_a_crash_in_the_background_import_leaves_the_upload_s_answer_stored_and_the_key_replayable(client, make_user, db, monkeypatch):
+    """The import runs after the answer was stored, so a crash in it strands nothing: the row holds the 202, and a retry
+    with the key replays it — no second job, and not 409 for 24 hours as before, when the storing came after the import
+    and never ran for one that died."""
+    email, jwt = make_user()
+    writer = agent(db, email)
+
+    def crashed_import(job_id, content):
+        raise RuntimeError("the worker died mid-import")
+
+    monkeypatch.setattr(imports, "_run_import", crashed_import)
+    first = _upload(client, writer)  # the 202 went out before the crash; the test client does not re-raise what came after it
+
+    assert first.status_code == 202, first.text
+    row, = keys(db, writer.token.id)
+    assert (row.response_status, row.response_body) == (202, first.json())
+
+    second = _upload(client, writer, request_id="agent-run-0002")
+
+    assert second.status_code == 202, second.text
+    assert second.content == first.content and second.headers[REPLAYED] == "true"
+    assert [job["id"] for job in client.get(f"{API}/imports/", headers=auth(jwt)).json()] == [first.json()["id"]]
+    assert actions(db, writer.token.id) == ["import.start"]
 
 
 def test_two_multipart_bodies_with_the_same_parts_and_another_boundary_are_the_same_request(client, make_user, db):
