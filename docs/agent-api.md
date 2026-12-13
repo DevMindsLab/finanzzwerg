@@ -13,7 +13,7 @@ Finanzzwerg is a self-hosted personal finance tracker: CSV imports become transa
 | Swagger UI, ReDoc | `/api/docs`, `/api/redoc` |
 | Health | `GET /health` → `{"status": "ok", "version": "<app version>"}` |
 
-The document, both UIs and `/health` need no credential; everything else does. Request and response bodies are JSON in UTF-8; the only non-JSON response is the CSV export. Amounts, dates and ids follow section 4.
+The document, both UIs, `/health`, register and login need no credential; everything else does. Request and response bodies are JSON in UTF-8; the only non-JSON response is the CSV export. Amounts, dates and ids follow section 4.
 
 Two actors use the API: the **user** (browser, session JWT, may do everything) and an **agent** (API token, held to the token's scopes by a guard on every router but auth). **Milestone M1, the current one, lets an agent token only read.** `propose` and the `write:*` scopes exist as names, but no token can hold them: `POST /api/v1/tokens/` answers 422 `Only the read scope is available so far.` Sections 7 and 8 therefore describe writes for scripts that hold a *session* token.
 
@@ -26,7 +26,7 @@ Every request carries the credential in the `Authorization` header as a bearer t
 | For | browsers, scripts acting as the user | agents |
 | Created by | `POST /api/v1/auth/login` with `{"email", "password"}` → `access_token` (`POST /api/v1/auth/register` returns one too) | `POST /api/v1/tokens/`, with a session JWT |
 | Lifetime | `ACCESS_TOKEN_EXPIRE_DAYS`, default 30 days | `expires_in_days` 1..3650, or never when omitted |
-| Revocation | none per session: stateless HS256, only a new `SECRET_KEY` invalidates them | `DELETE /api/v1/tokens/{token_id}`, at once; repeating it answers 204 |
+| Revocation | none per session: stateless HS256. They stop working with a new `SECRET_KEY`, or when the account is deleted or deactivated (401 `User not found or inactive.`) | `DELETE /api/v1/tokens/{token_id}`, at once; repeating it answers 204 |
 | Rights | everything | the token's scopes (section 3) |
 
 - Agent tokens — `POST /api/v1/tokens/` body: `name` (1..100 characters), `scopes`, optional `expires_in_days`, `password` (the user's password, asked again). The 201 response is the token listing plus **`token`, the secret**: `fzw_` followed by 40 characters `[A-Za-z0-9_-]`. It is shown exactly this once; only its SHA-256 hash is stored. `GET /api/v1/tokens/` lists `id`, `name`, `prefix` (the first 8 characters), `scopes`, `created_at`, `last_used_at`, `expires_at`, `revoked_at` — never the secret.
@@ -45,7 +45,7 @@ Authentication is resolved first, so a revoked token on a forbidden path is a 40
 | Scope | Allows, once a token holds it |
 |---|---|
 | `read` | every GET/HEAD/OPTIONS request: transactions, inbox, export, categories, rules, imports, presets, budgets, dashboard, analytics. Mandatory part of every token. |
-| `propose` | create proposals (M3), rule preview |
+| `propose` | create proposals (M3) |
 | `write:transactions` | categorise, create, edit transactions |
 | `write:rules` | create, edit, delete rules |
 | `write:categories` | manage categories |
@@ -63,7 +63,7 @@ How the guard decides (`scope_guard` in `backend/app/api/scopes.py`): a user ses
 | `imports`, `presets` | `write:imports` |
 | `proposals` (not built yet) | `propose` |
 
-**Milestone M1 (current): only `read` can be granted.** `propose` and every `write:*` are reserved names; no token holds them. `POST /api/v1/tokens/` refuses any other scope set with 422 `Only the read scope is available so far.` An unknown scope answers `Unknown scopes: <name>.`; a set without `read` answers `Every token needs the 'read' scope.` Consequently every non-read request of an agent outside the never-list is a 403 `Token lacks scope '…'` today.
+**Milestone M1 (current): only `read` can be granted.** `propose` and every `write:*` are reserved names; no token holds them. `POST /api/v1/tokens/` refuses any other scope set with 422 `Only the read scope is available so far.` An unknown scope answers `Unknown scopes: <name>.`; a non-empty set without `read` answers `Every token needs the 'read' scope.`; an empty list is a request validation error (the list-shaped 422). Consequently every non-read request of an agent outside the never-list is a 403 `Token lacks scope '…'` today.
 
 ## 4. Conventions
 
@@ -76,7 +76,8 @@ How the guard decides (`scope_guard` in `backend/app/api/scopes.py`): a user ses
 - **Amounts** are decimal strings with two places, `"-12.50"`. Expenses are negative, income positive. Parse them as decimals, never as floats.
 - **Dates** are `YYYY-MM-DD`, also in `date_from` and `date_to`. **Timestamps** are ISO 8601 with a timezone (`2026-12-13T05:05:00.123456Z` for UTC).
 - **`id`** fields are integers.
-- **Listings** return `{"items", "total", "page", "page_size", "pages"}`; `page_size` is at most 200, `pages` is 1 when there is nothing.
+- **Transaction listings** (`/api/v1/transactions/` and `/api/v1/transactions/inbox`) return `{"items", "total", "page", "page_size", "pages"}`; `page_size` is at most 200, `pages` is 1 when there is nothing.
+- Every other listing is a **bare JSON array without paging**: categories, rules, imports, presets, budgets, tokens and audit entries (the audit log pages with `before_id`, section 10). Their order: rules by `priority` descending, then `created_at` ascending; imports, tokens and audit entries newest first; categories, presets and budgets by name.
 - **Status enum** of a transaction (`backend/app/models/transaction.py`):
 
 | `status` | Meaning | Rules |
@@ -103,7 +104,7 @@ A rule has `name` and `pattern` (1..200 characters each — the pattern limit of
 
 | `apply_mode` | What happens after the write |
 |---|---|
-| `inbox` (default) | the active rules run over the `uncategorized` transactions only; an existing category is never overwritten |
+| `inbox` (default) | the active rules run over the `uncategorized` transactions only; an existing category is never overwritten. Exception: a transaction set back to `uncategorized` while keeping its category (end of section 4) is in the inbox and takes the rule's category |
 | `all` | the active rules run over every non-ignored transaction and **overwrite existing categories, including manual ones**. Use deliberately: there is no undo. Transactions without a matching rule keep theirs |
 
 The create and update endpoints discard the count; `POST /api/v1/rules/apply` returns `{"categorized": N}` (with `all`, N is the number of changed transactions).
@@ -114,7 +115,7 @@ Rules also run unasked: after a CSV import over the new rows only (`inbox` seman
 
 ## 6. Reading data efficiently
 
-**`GET /api/v1/transactions/`** — filters: `status`, `category_id`, `search` (at most 200 characters, case-insensitive substring of the description), `date_from`, `date_to` (inclusive), `amount_min`, `amount_max` (inclusive), `transaction_type` (`income` = amount > 0, `expense` = amount < 0), `page`, `page_size`.
+**`GET /api/v1/transactions/`** — filters: `status`, `category_id`, `search` (at most 200 characters, case-insensitive substring of the description; `%` and `_` in the text act as wildcards), `date_from`, `date_to` (inclusive), `amount_min`, `amount_max` (inclusive), `transaction_type` (`income` = amount > 0, `expense` = amount < 0), `page`, `page_size`.
 
 - `sort`: one of `date`, `amount`, `description`, `id`, optionally with `:asc` or `:desc`. Default `date:desc`; a bare field sorts ascending. `description` sorts case-insensitively; ties are broken by `id` descending. So `sort=amount:asc` lists the biggest expenses first.
 - `include_raw=true` adds `raw_data` to every item: the imported CSV row as the parser read it (column → string or null), `null` for manual entries. Without the flag the key is absent.
@@ -163,13 +164,13 @@ Nothing in this section works with an agent token in M1 (403).
 | absolute value 10000000000 or more | 422 `Amount must be below 9999999999.99.` |
 | `-12.5`, `-12`, `1E+2`, or a JSON number | accepted and stored with two places |
 
-**Duplicate detection** relies on the SHA-256 hash of `date|amount|description` (amount quantised to two places, description trimmed and lower-cased) that the CSV parser computes; a later import of the same row skips it as a duplicate. Two limitations: the hash is not checked when you post manually, so posting the same body twice creates two transactions; and a CSV amount with another number of decimals than two (`12.5` instead of `12.50`) hashes differently and is imported as a second transaction. Updating date, amount or description does not recompute the hash.
+**Duplicate detection** relies on the SHA-256 hash of `date|amount|description` (description trimmed and lower-cased) over the amount as the CSV parser read it; a later import of the same row skips it as a duplicate. Only the manual create path quantises the amount to two places before hashing. Two limitations: the hash is not checked when you post manually, so posting the same body twice creates two transactions; and a CSV amount with another number of decimals than two (`12.5` instead of `12.50`) hashes differently and is imported as a second transaction. Updating date, amount or description does not recompute the hash.
 
 **Categorise one** — `POST /api/v1/transactions/{txn_id}/categorize` with `category_id`: sets the category and `status=categorized` (on an `ignored` transaction too). With `"create_rule": true` and `rule_pattern` (1..200 characters) it also creates an active `substring` rule named `Auto: <first 80 characters of the pattern>` with priority 0 — after the transaction was updated, and without running it over other transactions. `rule_pattern` without `create_rule` is ignored; `create_rule` without `rule_pattern` creates nothing.
 
 **Bulk** — `POST /api/v1/transactions/bulk-categorize` with `{"transaction_ids": [...], "category_id": N}` → `{"updated": N}`. 1..1000 ids (422 above). Ids of other users are skipped and not counted; `ignored` transactions are set to `categorized` like any other.
 
-**Edit, delete** — `PATCH /api/v1/transactions/{txn_id}` accepts `date`, `amount`, `description`, `category_id` (null unlinks) and `status`; the amount rules above apply, except that zero is allowed. `DELETE /api/v1/transactions/{txn_id}` answers 204. Rules, categories, budgets and presets are written through their collections (sections 3 and 5). No write in this section is audited today (section 10).
+**Edit, delete** — `PATCH /api/v1/transactions/{txn_id}` accepts `date`, `amount`, `description`, `category_id` (null unlinks) and `status`; the amount rules above apply, except that zero is allowed. `DELETE /api/v1/transactions/{txn_id}` answers 204. Rules, categories, budgets and presets are written through their collections (sections 3 and 5). There: default categories cannot be deleted (400 `Default categories cannot be deleted.`); deleting a category unlinks its transactions (`categorized` ones go back to the inbox), deletes its rules and its budgets; budgets and presets are updated with `PUT`, not `PATCH`; duplicate names answer 409 (`Category '<name>' already exists.`, `A budget for this category already exists.`, `A preset named '<name>' already exists.`). No write in this section is audited today (section 10).
 
 ## 8. Imports (session token)
 
@@ -199,7 +200,7 @@ Nothing in this section works with an agent token in M1 (403).
 | `{"detail": "Internal Server Error.", "code": "internal_error", "request_id": "…"}` | unhandled exception (500); the traceback is logged with the request id |
 
 - **`code`** is an optional machine-readable string next to `detail`. Today only the 500 shape carries it: the `ApiError` class exists (`backend/app/api/errors.py`) but no endpoint raises it. Branch on the status code and `detail` for now.
-- **`X-Request-ID`** is on every response, 413 and 500 included. A request id matching `^[A-Za-z0-9_-]{8,64}$` is echoed; anything else is replaced by a generated 32-character hex id. Send one per logical operation and quote it when reporting a 500.
+- **`X-Request-ID`** is on every response to a request against the API, 307, 413 and 500 included. Only CORS preflight responses (`OPTIONS` with an `Origin` header) are answered before that middleware and carry none. A request id matching `^[A-Za-z0-9_-]{8,64}$` is echoed; anything else is replaced by a generated 32-character hex id. Send one per logical operation and quote it when reporting a 500.
 - **413 body limit:** request bodies above `MAX_UPLOAD_SIZE_MB` + 1 MiB are refused while they arrive, for every method (section 8).
 - Ids of another user answer 404 (`Transaction not found.`, `Category not found.`, …), never 401 or 403: the API does not leak their existence. A foreign category in a rule, budget or transaction is such a 404 too.
 
