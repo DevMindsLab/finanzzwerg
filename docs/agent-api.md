@@ -77,12 +77,12 @@ How the guard decides (`scope_guard` in `backend/app/api/scopes.py`): a user ses
 - **Dates** are `YYYY-MM-DD`, also in `date_from` and `date_to`. **Timestamps** are ISO 8601 with a timezone (`2026-12-13T05:05:00.123456Z` for UTC).
 - **`id`** fields are integers.
 - **Transaction listings** (`/api/v1/transactions/` and `/api/v1/transactions/inbox`) return `{"items", "total", "page", "page_size", "pages"}`; `page_size` is at most 200, `pages` is 1 when there is nothing.
-- Every other listing is a **bare JSON array without paging**: categories, rules, imports, presets, budgets, tokens and audit entries (the audit log pages with `before_id`, section 10). Their order: rules by `priority` descending, then `created_at` ascending; imports, tokens and audit entries newest first; categories, presets and budgets by name.
+- Every other listing is a **bare JSON array without paging**: categories, rules, imports, presets, budgets, tokens and audit entries (the audit log pages with `before_id`, section 10). Their order: rules by `priority` descending, then `created_at` ascending; imports, tokens and audit entries newest first; categories and presets by name, budgets by category name.
 - **Status enum** of a transaction (`backend/app/models/transaction.py`):
 
 | `status` | Meaning | Rules |
 |---|---|---|
-| `uncategorized` | no category yet — this is the inbox | the `inbox` apply mode processes these |
+| `uncategorized` | in the inbox: no category yet, or set back by hand (the status is independent of the category, see below) | the `inbox` apply mode processes these |
 | `categorized` | has a category (by rule, import or user) | only `all` mode touches them |
 | `ignored` | left out of inbox, dashboard, analytics and budgets | never touched, in any mode |
 
@@ -187,7 +187,7 @@ Nothing in this section works with an agent token in M1 (403).
 | `duplicate_rows` | skipped as duplicates (in the file or already in the database) |
 | `error_message` | see below; also set on `completed` jobs |
 
-**Duplicates:** a row is skipped when its hash (section 7) occurs earlier in the file or already exists among the user's transactions — from an earlier import or a manual entry with the same date, two-decimal amount and description. The hash is over the CSV amount text: `12.5` and `12.50` differ.
+**Duplicates:** a row is skipped when its hash (section 7) occurs earlier in the file or already exists among the user's transactions — from an earlier import or a manual entry with the same date, two-decimal amount and description. The hash is over the amount as the parser normalised it, decimal places kept: `12.5` and `12.50` differ.
 
 **Errors live in `error_message` of the job**, not in the upload response. Rows that fail to parse are skipped and reported: if at least one row parsed, the job completes with `N row(s) skipped: <first 3 errors>`; if nothing parsed, `status` is `failed` with the first 5 errors joined by `; `. An unexpected exception gives `failed` with the exception text. All are cut at 1000 characters. The active rules run over the new rows (`inbox` semantics). `DELETE /api/v1/imports/` removes the job history; the transactions stay.
 
@@ -200,7 +200,7 @@ Nothing in this section works with an agent token in M1 (403).
 | `{"detail": "Internal Server Error.", "code": "internal_error", "request_id": "…"}` | unhandled exception (500); the traceback is logged with the request id |
 
 - **`code`** is an optional machine-readable string next to `detail`. Today only the 500 shape carries it: the `ApiError` class exists (`backend/app/api/errors.py`) but no endpoint raises it. Branch on the status code and `detail` for now.
-- **`X-Request-ID`** is on every response to a request against the API, 307, 413 and 500 included. Only CORS preflight responses (`OPTIONS` with an `Origin` header) are answered before that middleware and carry none. A request id matching `^[A-Za-z0-9_-]{8,64}$` is echoed; anything else is replaced by a generated 32-character hex id. Send one per logical operation and quote it when reporting a 500.
+- **`X-Request-ID`** is on every response to a request against the API, 307, 413 and 500 included. Only CORS preflight responses (`OPTIONS` with an `Access-Control-Request-Method` header) are answered before that middleware and carry none. A request id matching `^[A-Za-z0-9_-]{8,64}$` is echoed; anything else is replaced by a generated 32-character hex id. Send one per logical operation and quote it when reporting a 500.
 - **413 body limit:** request bodies above `MAX_UPLOAD_SIZE_MB` + 1 MiB are refused while they arrive, for every method (section 8).
 - Ids of another user answer 404 (`Transaction not found.`, `Category not found.`, …), never 401 or 403: the API does not leak their existence. A foreign category in a rule, budget or transaction is such a 404 too.
 
