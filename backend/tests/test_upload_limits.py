@@ -64,18 +64,19 @@ def test_oversized_upload_is_413(client, make_user):
 
 def test_oversized_upload_with_understated_content_length_is_413_after_the_limit(client, make_user, file_reads):
     _, token = make_user()
-    content = _csv_of_size(4 * MB)
+    # Small enough to pass the body size middleware, so only the chunked read
+    # can catch the file: the declared length lies.
+    content = _csv_of_size(3 * MB // 2)
 
-    # The declared length lies, so only the chunked read can catch the file.
     response = _upload(client, token, content, headers={"Content-Length": "1"})
 
     assert response.status_code == 413
     assert response.json()["detail"] == "File exceeds the 1 MB limit."
     assert client.get(f"{API}/imports/", headers=auth(token)).json() == []
     # Never one unbounded read, never past the limit plus one chunk.
+    assert file_reads
     assert all(0 < size <= MB for size, _ in file_reads)
     assert sum(returned for _, returned in file_reads) <= MB + max(size for size, _ in file_reads)
-    assert sum(returned for _, returned in file_reads) < len(content)
 
 
 def test_upload_at_the_limit_is_accepted(client, make_user):
@@ -112,3 +113,39 @@ def test_declared_content_length_over_limit_is_413_without_reading(client, make_
     assert response.json()["detail"] == "File exceeds the 1 MB limit."
     assert file_reads == []
     assert client.get(f"{API}/imports/", headers=auth(token)).json() == []
+
+
+def test_oversized_body_is_rejected_before_the_multipart_parser_runs(client, make_user, file_reads):
+    _, token = make_user()
+
+    response = _upload(client, token, _csv_of_size(3 * MB))
+
+    assert response.status_code == 413, response.text
+    assert response.json()["detail"] == "Request body exceeds the 1 MB limit."
+    assert file_reads == []
+    assert client.get(f"{API}/imports/", headers=auth(token)).json() == []
+
+
+def test_body_limit_413_keeps_cors_headers(client, make_user):
+    _, token = make_user()
+    # The middleware sits inside CORSMiddleware, so a browser gets to read the 413.
+    response = _upload(client, token, _csv_of_size(3 * MB), headers={"Origin": "http://localhost:5173"})
+
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Request body exceeds the 1 MB limit."
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+def test_body_limit_allows_ordinary_json_bodies(client, make_user):
+    _, token = make_user()
+
+    response = client.post(f"{API}/categories/", headers=auth(token), json={"name": "Hobbies"})
+
+    assert response.status_code == 201
+    assert response.json()["name"] == "Hobbies"
+
+
+def test_body_limit_ignores_get_requests(client):
+    response = client.get("/health")
+
+    assert response.status_code == 200
