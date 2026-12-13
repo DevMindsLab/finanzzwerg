@@ -156,12 +156,16 @@ class RuleService:
         return categorized
 
     def reapply_all_rules(self, db: Session, user_id: int) -> int:
-        """Apply all active rules to ALL transactions for a user, overriding existing categorizations."""
+        """Apply all active rules to all transactions except ignored ones, overriding existing categorizations."""
         rules = self.get_all(db, user_id, active_only=True)
         if not rules:
             return 0
 
-        transactions = db.query(Transaction).filter(Transaction.user_id == user_id).all()
+        transactions = (
+            db.query(Transaction)
+            .filter(Transaction.user_id == user_id, Transaction.status != TransactionStatus.IGNORED)
+            .all()
+        )
         updated = 0
         cache = _RegexCache()
 

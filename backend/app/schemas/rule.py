@@ -8,7 +8,8 @@ from app.models.rule import MatchType
 from app.schemas.category import CategoryResponse
 
 # Which transactions the rules are applied to after a rule write or on POST /rules/apply:
-# "inbox" only touches uncategorized transactions, "all" re-applies to every transaction.
+# "inbox" only touches uncategorized transactions, "all" re-applies to every transaction
+# except ignored ones.
 ApplyMode = Literal["inbox", "all"]
 
 

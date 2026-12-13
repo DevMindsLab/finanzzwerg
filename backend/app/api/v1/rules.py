@@ -10,7 +10,7 @@ router = APIRouter()
 
 APPLY_MODE_DOC = (
     "How far the rules are applied: 'inbox' (default) only to uncategorized transactions, "
-    "'all' to every transaction, overwriting existing categories."
+    "'all' to every transaction except ignored ones, overwriting existing categories."
 )
 
 

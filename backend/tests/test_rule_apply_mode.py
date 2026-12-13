@@ -76,6 +76,25 @@ def test_apply_mode_all_reapplies_to_categorized_transactions(client, make_user)
     assert txns["bakery"]["status"] == "uncategorized"
 
 
+def test_apply_mode_all_leaves_ignored_transactions_alone(client, make_user):
+    _, token = make_user()
+    manual = create_category(client, token, "Manual")["id"]
+    auto = create_category(client, token, "Auto")["id"]
+    upload_csv(client, token, [["2026-11-03", "-9.99", "coffee"], ["2026-11-04", "-9.99", "coffee beans"]])
+    coffee = _by_description(client, token)["coffee"]
+    _categorize(client, token, coffee["id"], manual)
+    r = client.patch(f"{API}/transactions/{coffee['id']}", headers=auth(token), json={"status": "ignored"})
+    assert r.status_code == 200, r.text
+
+    _create_rule(client, token, auto, pattern="cof", apply_mode="all")
+    response = client.post(f"{API}/rules/apply", headers=auth(token), params={"apply_mode": "all"})
+
+    assert response.json() == {"categorized": 0}
+    txns = _by_description(client, token)
+    assert (txns["coffee"]["status"], txns["coffee"]["category_id"]) == ("ignored", manual)
+    assert (txns["coffee beans"]["status"], txns["coffee beans"]["category_id"]) == ("categorized", auto)
+
+
 def test_apply_endpoint_defaults_to_inbox_and_returns_categorized_count(client, make_user):
     _, token = make_user()
     manual = create_category(client, token, "Manual")["id"]
