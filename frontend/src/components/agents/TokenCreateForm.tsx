@@ -72,7 +72,7 @@ export default function TokenCreateForm({
               key={tier.id}
               className={`flex items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors ${
                 checked
-                  ? "border-brand-500 bg-brand-50 dark:bg-brand-950/40"
+                  ? "border-brand-500 bg-brand-50 dark:bg-brand-900/40"
                   : "border-slate-300 bg-white dark:border-slate-600 dark:bg-slate-800"
               } ${tier.unlocked ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
             >

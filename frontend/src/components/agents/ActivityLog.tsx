@@ -24,18 +24,18 @@ type UndoDialog =
   | { kind: "entry"; group: AuditGroup; entry: AuditEntry }
   | { kind: "since"; group: AuditGroup; count: number; more: boolean };
 
-/** The undo errors by code; anything else shows the server's detail. */
-function undoError(t: TFunction, code: string | undefined, message: string): { text: string; detail?: string } {
+/** The undo errors by code; anything else shows the server's detail. A coded error is final for this dialog: retrying cannot change the answer. */
+function undoError(t: TFunction, code: string | undefined, message: string): { text: string; detail?: string; final: boolean } {
   switch (code) {
     case "not_undoable":
-      return { text: t("agents.activity.undo_error_not_undoable") };
+      return { text: t("agents.activity.undo_error_not_undoable"), final: true };
     case "already_undone":
-      return { text: t("agents.activity.undo_error_already_undone") };
+      return { text: t("agents.activity.undo_error_already_undone"), final: true };
     case "undo_conflict":
       // The server's detail names the entry that is in the way.
-      return { text: t("agents.activity.undo_error_conflict"), detail: message };
+      return { text: t("agents.activity.undo_error_conflict"), detail: message, final: true };
     default:
-      return { text: message };
+      return { text: message, final: false };
   }
 }
 
@@ -80,7 +80,7 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
   const tokenNames = useMemo(() => new Map(tokens.map((token) => [token.id, token])), [tokens]);
 
   const [dialog, setDialog] = useState<UndoDialog | null>(null);
-  const [dialogError, setDialogError] = useState<{ text: string; detail?: string } | null>(null);
+  const [dialogError, setDialogError] = useState<{ text: string; detail?: string; final: boolean } | null>(null);
 
   const undoMutation = useMutation({
     // Undoing any entry of a group undoes the whole group; everything-from-here goes with the newest entry's id.
@@ -228,6 +228,13 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
                         variant="secondary"
                         icon={<Undo2 className="w-3.5 h-3.5" />}
                         disabled={!canUndoFrom(group) || undoMutation.isPending}
+                        title={
+                          canUndoFrom(group)
+                            ? undefined
+                            : group.entries[0].undone
+                              ? t("agents.activity.undo_error_already_undone")
+                              : t("agents.activity.undo_disabled_hint")
+                        }
                         onClick={() =>
                           openDialog({
                             kind: "since",
@@ -314,7 +321,13 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
             <Button variant="secondary" onClick={closeDialog} disabled={undoMutation.isPending}>
               {t("common.cancel")}
             </Button>
-            <Button variant="danger" icon={<Undo2 className="w-4 h-4" />} loading={undoMutation.isPending} onClick={() => { if (dialog) undoMutation.mutate(dialog); }}>
+            <Button
+              variant="danger"
+              icon={<Undo2 className="w-4 h-4" />}
+              loading={undoMutation.isPending}
+              disabled={dialogError?.final === true}
+              onClick={() => { if (dialog) undoMutation.mutate(dialog); }}
+            >
               {t("agents.activity.undo_confirm")}
             </Button>
           </>

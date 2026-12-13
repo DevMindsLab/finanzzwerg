@@ -193,7 +193,7 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
                 className={cn(
                   "min-w-0 px-3 py-2 text-left text-sm transition-colors disabled:cursor-not-allowed",
                   active
-                    ? "bg-brand-50 dark:bg-brand-950/40 text-brand-700 dark:text-brand-200"
+                    ? "bg-brand-50 dark:bg-brand-900/40 text-brand-700 dark:text-brand-200"
                     : "text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50",
                   !candidate.unlocked && "opacity-60",
                 )}
