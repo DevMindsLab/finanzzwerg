@@ -157,6 +157,38 @@ def test_bulk_categorize_writes_one_row_per_transaction(client, make_user, db):
     assert all((r.before["category_id"], r.after["category_id"], r.after["status"]) == (None, food["id"], "categorized") for r in rows)
 
 
+def test_categorizing_to_the_state_the_transaction_already_has_writes_no_row(client, make_user, db):
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"daily_writes": 1})
+    food = create_category(client, jwt, "Food")
+    drinks = create_category(client, jwt, "Drinks")
+    txn = client.post(f"{TXNS}/", headers=auth(jwt), json=_payload()).json()
+    client.post(f"{TXNS}/{txn['id']}/categorize", headers=auth(jwt), json={"category_id": food["id"]})
+
+    assert client.post(f"{TXNS}/{txn['id']}/categorize", headers=writer.headers, json={"category_id": food["id"]}).status_code == 200
+    assert actions(db, writer.token.id) == []  # nothing changed, nothing to record — and nothing counted
+
+    assert client.post(f"{TXNS}/{txn['id']}/categorize", headers=writer.headers, json={"category_id": drinks["id"]}).status_code == 200
+    assert actions(db, writer.token.id) == ["transaction.categorize"]
+
+
+def test_bulk_categorize_writes_rows_only_for_the_transactions_that_change(client, make_user, db):
+    email, jwt = make_user()
+    writer = agent(db, email)
+    food = create_category(client, jwt, "Food")
+    upload_csv(client, jwt, [["2026-01-05", "-12.50", "Coffee"], ["2026-01-06", "-13.00", "Tea"], ["2026-01-07", "-1.00", "Cake"]])
+    by_description = {t["description"]: t for t in list_transactions(client, jwt)}
+    for name in ("Coffee", "Tea"):
+        client.post(f"{TXNS}/{by_description[name]['id']}/categorize", headers=auth(jwt), json={"category_id": food["id"]})
+    ids = [t["id"] for t in list_transactions(client, jwt)]
+
+    response = client.post(f"{TXNS}/bulk-categorize", headers=writer.headers, json={"transaction_ids": ids, "category_id": food["id"]})
+
+    assert response.json() == {"updated": 3}  # the update itself still touches every id, as for a user
+    rows = entries(db, writer.token.id)
+    assert [(r.action, r.resource_id) for r in rows] == [("transaction.categorize", str(by_description["Cake"]["id"]))]
+
+
 # ── Rules: create, update, apply, delete — and the transactions they change ──
 
 
@@ -286,12 +318,15 @@ def test_category_delete_audits_its_transactions_and_its_rules_too(client, make_
     client.post(f"{TXNS}/{by_description['Tea']['id']}/categorize", headers=auth(jwt), json={"category_id": food["id"]})
     client.patch(f"{TXNS}/{by_description['Tea']['id']}", headers=auth(jwt), json={"status": "ignored"})  # keeps its status, loses the link
     rules = [_rule(client, jwt, food["id"], pattern="cof"), _rule(client, jwt, food["id"], pattern="tea")]
+    budget = client.post(f"{API}/budgets/", headers=auth(jwt), json={"category_id": food["id"], "amount": "100.00"}).json()
 
     response = client.delete(f"{API}/categories/{food['id']}", headers=writer.headers)
 
     assert response.status_code == 204, response.text
     rows = entries(db, writer.token.id)
-    assert [r.action for r in rows] == ["category.delete", "transaction.update", "transaction.update", "rule.delete", "rule.delete"]
+    assert [r.action for r in rows] == [
+        "category.delete", "transaction.update", "transaction.update", "rule.delete", "rule.delete", "budget.delete",
+    ]
     assert (rows[0].resource_type, rows[0].resource_id, rows[0].after) == ("category", str(food["id"]), None)
     assert rows[0].before == {"name": "Food", "color": "#6b7280", "icon": None, "is_income": False, "is_default": False}
     unlinked = {r.resource_id: (r.before, r.after) for r in rows[1:3]}
@@ -301,7 +336,9 @@ def test_category_delete_audits_its_transactions_and_its_rules_too(client, make_
     assert (unlinked[coffee][1]["category_id"], unlinked[coffee][1]["status"]) == (None, "uncategorized")  # back in the inbox
     assert (unlinked[tea][0]["status"], unlinked[tea][1]["category_id"], unlinked[tea][1]["status"]) == ("ignored", None, "ignored")
     assert {r.resource_id for r in rows[3:]} == {str(rule["id"]) for rule in rules}
-    assert all(r.before == {"name": "rule", "pattern": p, "match_type": "substring", "category_id": food["id"], "is_active": True, "priority": 0} for r, p in zip(rows[3:], ("cof", "tea")))
+    assert all(r.before == {"name": "rule", "pattern": p, "match_type": "substring", "category_id": food["id"], "is_active": True, "priority": 0} for r, p in zip(rows[3:5], ("cof", "tea")))
+    # The budget the category's cascade removes has its own row, so an undo can bring it back.
+    assert (rows[5].resource_type, rows[5].resource_id, rows[5].before, rows[5].after) == ("budget", str(budget["id"]), {"amount": "100.00", "category_id": food["id"]}, None)
     assert {r.request_id for r in rows} == {REQUEST_ID}
     # What the fan-out describes is what happened.
     after = {t["description"]: (t["category_id"], t["status"]) for t in list_transactions(client, jwt)}
@@ -309,6 +346,7 @@ def test_category_delete_audits_its_transactions_and_its_rules_too(client, make_
     names = [c["name"] for c in client.get(f"{API}/categories/", headers=auth(jwt)).json()]
     assert "Food" not in names and "Keep" in names
     assert client.get(f"{API}/rules/", headers=auth(jwt)).json() == []
+    assert client.get(f"{API}/budgets/", headers=auth(jwt)).json() == []
 
 
 # ── Budgets ─────────────────────────────────────────────────────────────────
@@ -482,7 +520,7 @@ WALK = [
     ("transaction.create", "transaction"),  # POST /transactions/
     ("transaction.update", "transaction"),  # PATCH /transactions/{id}
     ("transaction.categorize", "transaction"),  # POST /transactions/{id}/categorize
-    ("transaction.categorize", "transaction"),  # POST /transactions/bulk-categorize
+    # POST /transactions/bulk-categorize on a row already in that category: no row
     ("rule.create", "rule"),  # POST /rules/ — its apply catches the manual "coffee" entry
     ("transaction.categorize", "transaction"),
     ("category.create", "category"),  # POST /categories/ (Drinks)

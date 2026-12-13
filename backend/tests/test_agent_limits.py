@@ -2,6 +2,7 @@
 import pytest
 
 from agent_helpers import REQUEST_ID, actions, agent, entries
+from app.services.limits_service import validate_limits
 from helpers import API, auth, create_category, list_transactions, upload_csv
 
 TXNS = f"{API}/transactions"
@@ -63,14 +64,55 @@ def test_every_delete_is_refused_without_allow_delete_and_the_rows_survive(clien
 
     for path in (f"{TXNS}/{txn}", f"{API}/categories/{food['id']}", f"{API}/rules/{rule['id']}", f"{API}/budgets/{budget['id']}", f"{API}/presets/{preset['id']}"):
         _refused(client.delete(path, headers=writer.headers), "Limit 'allow_delete'.")
-    # The limit is judged before the lookup: an id that does not exist is refused the same way.
-    _refused(client.delete(f"{TXNS}/999999", headers=writer.headers), "Limit 'allow_delete'.")
+    # The lookup comes first on every path: an id that does not exist answers 404, limit or not.
+    assert client.delete(f"{TXNS}/999999", headers=writer.headers).status_code == 404
 
     assert len(list_transactions(client, jwt)) == 1
     assert food["id"] in [c["id"] for c in client.get(f"{API}/categories/", headers=auth(jwt)).json()]
     assert [r["id"] for r in client.get(f"{API}/rules/", headers=auth(jwt)).json()] == [rule["id"]]
     assert [b["id"] for b in client.get(f"{API}/budgets/", headers=auth(jwt)).json()] == [budget["id"]]
     assert [p["id"] for p in client.get(f"{API}/presets/", headers=auth(jwt)).json()] == [preset["id"]]
+    assert actions(db, writer.token.id) == []
+
+
+UNKNOWN = 999999
+
+
+def test_unknown_ids_answer_404_before_any_limit_is_judged(client, make_user, db):
+    """The order on every agent write path: the 404 lookup, then the limit checks, then the write."""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"allow_delete": False, "daily_writes": 0, "max_bulk": 1})
+    food = create_category(client, jwt, "Food")
+    txn = client.post(f"{TXNS}/", headers=auth(jwt), json=_payload()).json()["id"]
+    rule = client.post(f"{API}/rules/", headers=auth(jwt), json={"name": "r", "pattern": "zzz", "category_id": food["id"]}).json()["id"]
+    budget = client.post(f"{API}/budgets/", headers=auth(jwt), json={"category_id": food["id"], "amount": "100.00"}).json()["id"]
+    preset = client.post(f"{API}/presets/", headers=auth(jwt), json={"name": "bank", "profile": {}}).json()["id"]
+
+    for method, path, body in [
+        ("PATCH", f"{TXNS}/{UNKNOWN}", {"description": "Tea"}),
+        ("POST", f"{TXNS}/{UNKNOWN}/categorize", {"category_id": food["id"]}),
+        ("DELETE", f"{TXNS}/{UNKNOWN}", None),
+        ("PATCH", f"{API}/rules/{UNKNOWN}", {"pattern": "cof"}),
+        ("DELETE", f"{API}/rules/{UNKNOWN}", None),
+        ("PATCH", f"{API}/categories/{UNKNOWN}", {"color": "#00ff00"}),
+        ("DELETE", f"{API}/categories/{UNKNOWN}", None),
+        ("PUT", f"{API}/budgets/{UNKNOWN}", {"amount": "150.00"}),
+        ("DELETE", f"{API}/budgets/{UNKNOWN}", None),
+        ("PUT", f"{API}/presets/{UNKNOWN}", {"name": "other"}),
+        ("DELETE", f"{API}/presets/{UNKNOWN}", None),
+    ]:
+        response = client.request(method, path, headers=writer.headers, json=body)
+        assert response.status_code == 404, (method, path, response.text)
+
+    # Known ids reach the limits: the same token, the same calls, now refused by them.
+    _refused(client.patch(f"{TXNS}/{txn}", headers=writer.headers, json={"description": "Tea"}), "Limit 'daily_writes'.")
+    _refused(client.post(f"{TXNS}/{txn}/categorize", headers=writer.headers, json={"category_id": food["id"]}), "Limit 'daily_writes'.")
+    _refused(client.delete(f"{TXNS}/{txn}", headers=writer.headers), "Limit 'allow_delete'.")
+    _refused(client.delete(f"{API}/rules/{rule}", headers=writer.headers), "Limit 'allow_delete'.")
+    _refused(client.delete(f"{API}/categories/{food['id']}", headers=writer.headers), "Limit 'allow_delete'.")
+    _refused(client.put(f"{API}/budgets/{budget}", headers=writer.headers, json={"amount": "150.00"}), "Limit 'daily_writes'.")
+    _refused(client.delete(f"{API}/budgets/{budget}", headers=writer.headers), "Limit 'allow_delete'.")
+    _refused(client.delete(f"{API}/presets/{preset}", headers=writer.headers), "Limit 'allow_delete'.")
     assert actions(db, writer.token.id) == []
 
 
@@ -145,22 +187,30 @@ def test_bulk_categorize_counts_one_row_per_transaction(client, make_user, db):
     assert actions(db, writer.token.id) == ["transaction.categorize"] * 2
 
 
-def test_category_delete_counts_its_transactions_and_its_rules(client, make_user, db):
+def test_category_delete_counts_its_transactions_rules_and_budgets(client, make_user, db):
     email, jwt = make_user()
-    writer = agent(db, email, limits={"allow_delete": True, "daily_writes": 3})
+    writer = agent(db, email, limits={"allow_delete": True, "daily_writes": 4})
     food = create_category(client, jwt, "Food")
     upload_csv(client, jwt, [["2026-01-05", "-12.50", "Coffee"], ["2026-01-06", "-13.00", "Tea"]])
     for t in list_transactions(client, jwt):
         client.post(f"{TXNS}/{t['id']}/categorize", headers=auth(jwt), json={"category_id": food["id"]})
     rule = client.post(f"{API}/rules/", headers=auth(jwt), json={"name": "r", "pattern": "zzz", "category_id": food["id"]}).json()
+    client.post(f"{API}/budgets/", headers=auth(jwt), json={"category_id": food["id"], "amount": "100.00"})
 
-    # The category, its two transactions and its rule: four rows against a budget of three.
+    # The category, its two transactions, its rule and the budget its cascade removes: five rows against a budget of four.
     _refused(client.delete(f"{API}/categories/{food['id']}", headers=writer.headers), "Limit 'daily_writes'.")
 
     assert food["id"] in [c["id"] for c in client.get(f"{API}/categories/", headers=auth(jwt)).json()]
     assert all(t["category_id"] == food["id"] for t in list_transactions(client, jwt))
     assert [r["id"] for r in client.get(f"{API}/rules/", headers=auth(jwt)).json()] == [rule["id"]]
+    assert len(client.get(f"{API}/budgets/", headers=auth(jwt)).json()) == 1
     assert actions(db, writer.token.id) == []
+
+    # One row more in the budget and the same delete goes through, writing all five.
+    writer.token.limits = validate_limits({"allow_delete": True, "daily_writes": 5})
+    db.commit()
+    assert client.delete(f"{API}/categories/{food['id']}", headers=writer.headers).status_code == 204
+    assert actions(db, writer.token.id) == ["category.delete", "transaction.update", "transaction.update", "rule.delete", "budget.delete"]
 
 
 def test_rule_create_counts_the_transactions_its_apply_will_change(client, make_user, db):

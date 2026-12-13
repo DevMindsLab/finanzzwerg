@@ -4,7 +4,16 @@ from sqlalchemy.orm import Session
 from app.api.deps import DB, AuthContext, CurrentUser, get_auth_context
 from app.models.user import User
 from app.schemas.category import CategoryCreate, CategoryResponse, CategoryUpdate
-from app.services.agent_writes import agent_token, agent_transaction, audit_rows, capture_category, capture_rule, capture_transaction
+from app.services.agent_writes import (
+    agent_token,
+    agent_transaction,
+    audit_rows,
+    capture_budget,
+    capture_category,
+    capture_rule,
+    capture_transaction,
+)
+from app.services.budget_service import budget_service
 from app.services.limits_service import check_daily_writes, check_delete
 from app.services.category_service import category_service
 from app.services.rule_service import rule_service
@@ -95,9 +104,9 @@ def update_category(
         cat = category_service.update(db, category_id, data, ctx.user.id)
     else:
         with agent_transaction(db) as session:
-            check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             cat = category_service.get_by_id(session, category_id, ctx.user.id)
             if cat is not None:
+                check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
                 before = capture_category(cat)
                 cat = category_service.update(session, category_id, data, ctx.user.id)
                 audit_rows(session, ctx, request, "category.update", "category", [(category_id, before, capture_category(cat))])
@@ -125,15 +134,17 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
         category_service.delete(db, category_id, ctx.user.id)
         return
     # The delete reaches further than the category: its transactions go back to
-    # the inbox and its rules are removed by the database. Each of those rows
-    # gets its own entry, next to the category's.
+    # the inbox, and the database removes its rules and its budget. Each of those
+    # rows gets its own entry, next to the category's, so an undo can restore them.
     with agent_transaction(db) as session:
         token = agent_token(session, ctx)
         check_delete(token)
         before = capture_category(cat)
         unlinked = [(t.id, capture_transaction(t)) for t in category_service.get_transactions(session, category_id, ctx.user.id)]
         removed = [(r.id, capture_rule(r)) for r in rule_service.get_by_category(session, category_id, ctx.user.id)]
-        check_daily_writes(session, ctx.token_id, token, 1 + len(unlinked) + len(removed))
+        budget = budget_service.get_by_category(session, category_id, ctx.user.id)
+        removed_budgets = [(budget.id, capture_budget(budget))] if budget is not None else []
+        check_daily_writes(session, ctx.token_id, token, 1 + len(unlinked) + len(removed) + len(removed_budgets))
         category_service.delete(session, category_id, ctx.user.id)
         # The service's bulk UPDATE bypasses the identity map: expire and read the rows fresh.
         session.expire_all()
@@ -141,3 +152,4 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
         audit_rows(session, ctx, request, "category.delete", "category", [(category_id, before, None)])
         audit_rows(session, ctx, request, "transaction.update", "transaction", [(i, b, after[i]) for i, b in unlinked])
         audit_rows(session, ctx, request, "rule.delete", "rule", [(i, b, None) for i, b in removed])
+        audit_rows(session, ctx, request, "budget.delete", "budget", [(i, b, None) for i, b in removed_budgets])

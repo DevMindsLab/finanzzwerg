@@ -128,12 +128,12 @@ def delete_rule(rule_id: int, request: Request, db: Session = DB, ctx: AuthConte
         deleted = rule_service.delete(db, rule_id, ctx.user.id)
     else:
         with agent_transaction(db) as session:
-            token = agent_token(session, ctx)
-            check_delete(token)
-            check_daily_writes(session, ctx.token_id, token, 1)
             rule = rule_service.get_by_id(session, rule_id, ctx.user.id)
             deleted = rule is not None
             if deleted:
+                token = agent_token(session, ctx)
+                check_delete(token)
+                check_daily_writes(session, ctx.token_id, token, 1)
                 before = capture_rule(rule)
                 rule_service.delete(session, rule_id, ctx.user.id)
                 audit_rows(session, ctx, request, "rule.delete", "rule", [(rule_id, before, None)])
