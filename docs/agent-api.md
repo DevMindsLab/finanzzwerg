@@ -98,7 +98,7 @@ A rule has `name` and `pattern` (1..200 characters each — the pattern limit of
 | `exact` | equals the pattern, case-insensitively |
 | `regex` | is matched anywhere by the Python `regex` pattern (`search` with `IGNORECASE`); each attempt is bounded to 0.1 s and a timeout counts as no match |
 
-**Regex validation:** on create and update a `regex` pattern is compiled in a spawned, resource-limited child process (budget 2 s and 128 MB). A syntax error answers 422 `pattern is not a valid regular expression: …`; a pattern too costly to compile answers 422 `Pattern is too complex to compile.`. On update the check runs on the combination about to be stored whenever `pattern` or `match_type` is in the body.
+**Regex validation:** on create and update a `regex` pattern is compiled in a spawned, resource-limited child process (a budget of 2 CPU seconds and 128 MB, enforced by the kernel, so machine load does not change the verdict). A syntax error answers 422 `pattern is not a valid regular expression: …`; a pattern too costly to compile answers 422 `Pattern is too complex to compile.`. On update the check runs on the combination about to be stored whenever `pattern` or `match_type` is in the body.
 
 **Apply mode** — the `apply_mode` query parameter of `POST /api/v1/rules/`, `PATCH /api/v1/rules/{rule_id}` and `POST /api/v1/rules/apply`:
 

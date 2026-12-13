@@ -1,5 +1,8 @@
 """Rule engine hardening: pattern validation on write and bounded regex matching."""
 import logging
+import multiprocessing
+import os
+import threading
 import time
 
 import pytest
@@ -202,6 +205,74 @@ def test_compile_guard_terminates_a_child_past_the_wall_clock_budget(monkeypatch
 
     with pytest.raises(PatternTooComplex):
         regex_guard.ensure_compilable("a")
+
+
+def test_wall_clock_cap_only_catches_a_hung_child():
+    # The compile budget is CPU time, enforced by the kernel in the child. The
+    # parent's wall clock is no second budget: on a loaded machine the child
+    # alone can take seconds to start, and an ordinary pattern was reported as
+    # "too complex" that way. So the cap has to leave room for that and the
+    # child's CPU kill has to sit just above the compile budget.
+    assert regex_guard.GUARD_TIMEOUT_SECONDS >= 10.0
+    assert regex_guard.COMPILE_TIME_BUDGET_SECONDS < regex_guard.CHILD_CPU_HARD_LIMIT_SECONDS <= regex_guard.COMPILE_TIME_BUDGET_SECONDS + 2
+    assert regex_guard.CHILD_CPU_SOFT_LIMIT_SECONDS == regex_guard.COMPILE_TIME_BUDGET_SECONDS
+
+
+def test_a_slow_but_cheap_child_is_not_called_too_complex(monkeypatch):
+    # The regression behind the constants above: a child that needs longer
+    # than three seconds of wall clock (here: a slow start under load) but
+    # reports a compile within its CPU budget is accepted. The child is
+    # replaced in-process because a spawned child cannot carry a local function.
+    real_pipe = multiprocessing.get_context("spawn").Pipe
+
+    class SlowProcess:
+        pid = 4242
+
+        def __init__(self, target, args, daemon=False):
+            self._child_end = args[1]
+
+        def start(self):
+            # The real child owns a duplicate of the pipe's write end, which
+            # outlives the parent closing its own copy.
+            kept = multiprocessing.connection.Connection(
+                os.dup(self._child_end.fileno()), readable=False, writable=True
+            )
+
+            def report_late():
+                time.sleep(3.5)
+                kept.send(("ok", 0.0001, 3.0))
+                kept.close()
+
+            threading.Thread(target=report_late, daemon=True).start()
+
+        def is_alive(self):
+            return False
+
+        def terminate(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def kill(self):
+            pass
+
+    class SlowContext:
+        Pipe = staticmethod(real_pipe)
+        Process = SlowProcess
+
+    monkeypatch.setattr(regex_guard.multiprocessing, "get_context", lambda method: SlowContext())
+
+    regex_guard.ensure_compilable("(")
+
+
+def test_a_cpu_bound_compile_is_killed_by_the_child():
+    # The pathological pattern does not fit the memory limit's failure mode
+    # here: it is compiled directly, so only the CPU limit can stop it.
+    started = time.monotonic()
+    with pytest.raises(PatternTooComplex):
+        regex_guard.ensure_compilable(PATHOLOGICAL_COMPILE_PATTERN)
+    assert time.monotonic() - started < 10.0
 
 
 def _insert_legacy_regex_rule(email: str, category_id: int, pattern: str) -> None:
