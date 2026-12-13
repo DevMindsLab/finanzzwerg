@@ -7,6 +7,16 @@ from app.models.transaction import TransactionStatus
 from app.schemas.category import CategoryResponse
 from app.schemas.guards import reject_nulls
 
+# Numeric(12,2) holds ten digits before the decimal point; a larger amount
+# overflows at the database (a 500), so the write schemas refuse it first.
+AMOUNT_COLUMN_LIMIT = Decimal("10000000000")
+
+
+def _amount_fits_column(value: Decimal | None) -> Decimal | None:
+    if value is not None and abs(value) >= AMOUNT_COLUMN_LIMIT:
+        raise ValueError(f"Amount must be below {AMOUNT_COLUMN_LIMIT - Decimal('0.01')}.")
+    return value
+
 
 class TransactionBase(BaseModel):
     date: Date
@@ -31,6 +41,7 @@ class TransactionUpdate(BaseModel):
 
     # category_id is nullable: null unlinks the transaction from its category.
     _required_fields = reject_nulls("date", "amount", "description", "status")
+    _check_amount = field_validator("amount")(_amount_fits_column)
 
 
 class TransactionCategorize(BaseModel):
@@ -91,6 +102,8 @@ class TransactionManualCreate(TransactionBase):
     @classmethod
     def _strip_description(cls, value: str) -> str:
         return value.strip() if isinstance(value, str) else value
+
+    _check_amount = field_validator("amount")(_amount_fits_column)
 
     @model_validator(mode="after")
     def _validate_manual_entry(self) -> "TransactionManualCreate":

@@ -1,4 +1,6 @@
 """Manual transaction creation (Task 1.7)."""
+import pytest
+
 from helpers import auth, create_category, list_transactions, upload_csv
 
 API = "/api/v1"
@@ -84,3 +86,55 @@ def test_import_skips_manually_entered_duplicate(client, make_user):
     matching = [t for t in list_transactions(client, token) if t["description"] == "Coffee"]
     assert len(matching) == 1
     assert matching[0]["id"] == created.json()["id"]
+
+
+def _assert_import_counts_as_duplicate(client, token, created: dict, csv_amount: str) -> None:
+    job = upload_csv(client, token, [["2026-02-01", csv_amount, "HashProbe"]])
+
+    assert job["status"] == "completed"
+    assert job["duplicate_rows"] == 1
+    assert job["processed_rows"] == 0
+    matching = [t for t in list_transactions(client, token) if t["description"] == "HashProbe"]
+    assert len(matching) == 1
+    assert matching[0]["id"] == created["id"]
+
+
+def test_import_skips_manually_entered_duplicate_with_one_decimal(client, make_user):
+    # A JSON number carries no trailing zero; the hash must still be the one
+    # the CSV parser computes for the row text "12.50".
+    _, token = make_user()
+    created = client.post(URL, headers=auth(token), json=_payload(date="2026-02-01", amount=12.5, description="HashProbe"))
+    assert created.status_code == 201, created.text
+
+    _assert_import_counts_as_duplicate(client, token, created.json(), "12.50")
+
+
+def test_import_skips_manually_entered_duplicate_with_exponent_amount(client, make_user):
+    _, token = make_user()
+    created = client.post(URL, headers=auth(token), json=_payload(date="2026-02-01", amount="1E+2", description="HashProbe"))
+    assert created.status_code == 201, created.text
+
+    _assert_import_counts_as_duplicate(client, token, created.json(), "100.00")
+
+
+@pytest.mark.parametrize("amount", ["1E+30", "123456789012.00"])
+def test_manual_amount_above_the_column_limit_is_422(client, make_user, amount):
+    # Numeric(12,2) overflows at the database, which would surface as a 500.
+    _, token = make_user()
+
+    r = client.post(URL, headers=auth(token), json=_payload(amount=amount))
+
+    assert r.status_code == 422, r.text
+    assert "Amount must be below 9999999999.99." in r.text
+    assert list_transactions(client, token) == []
+
+
+def test_update_amount_above_the_column_limit_is_422(client, make_user):
+    _, token = make_user()
+    created = client.post(URL, headers=auth(token), json=_payload()).json()
+
+    r = client.patch(f"{URL}{created['id']}", headers=auth(token), json={"amount": "1E+30"})
+
+    assert r.status_code == 422, r.text
+    assert "Amount must be below 9999999999.99." in r.text
+    assert client.get(f"{URL}{created['id']}", headers=auth(token)).json() == created

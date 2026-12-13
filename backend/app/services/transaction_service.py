@@ -150,16 +150,21 @@ class TransactionService:
         It carries the same hash the CSV parser computes for (date, amount,
         description), so a later import of the same row is skipped as a
         duplicate instead of inserting a second transaction.
+
+        The amount is quantised to two decimals first: the parser hashes the
+        CSV row's text ("12.50"), so "12.5" or "1E+2" must be normalised to
+        hash the same.
         """
+        amount = data.amount.quantize(Decimal("0.01"))
         txn = Transaction(
             user_id=user_id,
             date=data.date,
-            amount=data.amount,
+            amount=amount,
             description=data.description,
             category_id=data.category_id,
             status=TransactionStatus.CATEGORIZED if data.category_id is not None else TransactionStatus.UNCATEGORIZED,
             raw_data=None,
-            hash=_compute_hash(data.date, data.amount, data.description),
+            hash=_compute_hash(data.date, amount, data.description),
         )
         db.add(txn)
         db.commit()
