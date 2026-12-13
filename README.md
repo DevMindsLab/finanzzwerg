@@ -125,6 +125,14 @@ http://your-server-ip:8000/api/docs
 
 ---
 
+## Agent API
+
+Scripts and agents use the same REST API as the frontend. See
+[docs/agent-api.md](docs/agent-api.md) for agent tokens, scopes and the
+conventions the OpenAPI document does not show.
+
+---
+
 ## Architecture
 
 ```

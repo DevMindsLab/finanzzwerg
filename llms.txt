@@ -1,0 +1,11 @@
+# Finanzzwerg
+
+> Self-hosted, privacy-first personal finance management: CSV imports, rule-based categorisation, budgets and a dashboard.
+
+API base path: /api/v1 — OpenAPI document: /api/openapi.json — Swagger UI: /api/docs
+
+Authentication: every request sends an `Authorization: Bearer …` header with either the session JWT from POST /api/v1/auth/login (browsers, scripts acting as the user) or an agent token (`fzw_…`, created under POST /api/v1/tokens/); in milestone M1 an agent token can only read.
+
+## Docs
+
+- [Agent API guide](docs/agent-api.md): tokens, scopes, conventions, rule semantics, imports, errors and audit log — what the OpenAPI document does not say.
