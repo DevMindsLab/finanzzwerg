@@ -10,6 +10,9 @@ engine = create_engine(
     pool_pre_ping=True,
     pool_size=10,
     max_overflow=20,
+    # Do not inherit the cluster's client encoding: on a SQL_ASCII cluster
+    # psycopg2 would refuse to encode non-ASCII text (umlauts, em dashes).
+    connect_args={"client_encoding": "utf8"},
 )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

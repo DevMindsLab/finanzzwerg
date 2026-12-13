@@ -67,7 +67,7 @@ class ImportService:
 
             if result.errors and not result.transactions:
                 job.status = ImportJobStatus.FAILED
-                job.error_message = "; ".join(result.errors[:5])
+                job.error_message = "; ".join(result.errors[:5])[:1000]
                 db.commit()
                 return
 
@@ -103,14 +103,16 @@ class ImportService:
             job.duplicate_rows = duplicates
 
             if result.errors:
-                job.error_message = f"{len(result.errors)} row(s) skipped: " + "; ".join(result.errors[:3])
+                job.error_message = (
+                    f"{len(result.errors)} row(s) skipped: " + "; ".join(result.errors[:3])
+                )[:1000]
 
             # Apply rules
             if new_ids:
                 categorized = rule_service.apply_rules_to_transactions(db, user_id, new_ids)
                 logger.info(
                     "Job %d: %d new transactions, %d auto-categorized, %d duplicates",
-                    job_id, len(new_ids), categorized, duplicates,
+                    job_id, len(new_txns), categorized, duplicates,
                 )
 
             job.status = ImportJobStatus.COMPLETED
@@ -119,10 +121,20 @@ class ImportService:
 
         except Exception as exc:
             logger.exception("ImportJob %d failed", job_id)
-            job.status = ImportJobStatus.FAILED
-            job.error_message = str(exc)[:1000]
-            job.completed_at = datetime.now(tz=timezone.utc)
-            db.commit()
+            # A failed flush leaves the session unusable until it is rolled
+            # back; committing the FAILED state without this raised
+            # PendingRollbackError and the job stayed "processing" forever.
+            db.rollback()
+            try:
+                failed = db.query(ImportJob).filter(ImportJob.id == job_id).first()
+                if failed:
+                    failed.status = ImportJobStatus.FAILED
+                    failed.error_message = str(exc)[:1000]
+                    failed.completed_at = datetime.now(tz=timezone.utc)
+                    db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception("ImportJob %d: could not persist the FAILED state", job_id)
 
 
 import_service = ImportService()
