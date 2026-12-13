@@ -36,7 +36,7 @@ def decode_access_token(token: str) -> int | None:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM], options={"require": ["exp", "sub"]})
         sub = payload.get("sub")
         return int(sub) if sub is not None else None
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, ValueError):
-        # Both PyJWT errors are PyJWTError subclasses: an expired, forged or
-        # malformed token. ValueError covers a `sub` that is not an integer.
+    except (jwt.PyJWTError, ValueError):
+        # PyJWTError covers every refusal (expired, forged, malformed, missing
+        # required claims). ValueError covers a `sub` that is not an integer.
         return None
