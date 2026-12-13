@@ -124,6 +124,9 @@ export interface TransactionFilters {
 
 export type MatchType = "substring" | "exact" | "regex";
 
+/** Which transactions a rule application touches: uncategorized only (backend default) or all but ignored. */
+export type RuleApplyMode = "inbox" | "all";
+
 export interface Rule {
   id: number;
   name: string;

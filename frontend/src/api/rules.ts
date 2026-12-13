@@ -1,5 +1,5 @@
 import client from "./client";
-import type { Rule, RuleCreate, RuleUpdate } from "@/types";
+import type { Rule, RuleCreate, RuleUpdate, RuleApplyMode } from "@/types";
 
 export const rulesApi = {
   list: async (activeOnly = false): Promise<Rule[]> => {
@@ -28,8 +28,14 @@ export const rulesApi = {
     await client.delete(`/rules/${id}`);
   },
 
-  applyAll: async (): Promise<{ categorized: number }> => {
-    const { data } = await client.post<{ categorized: number }>("/rules/apply");
+  /**
+   * Apply the active rules. apply_mode "inbox" (backend default) only touches
+   * uncategorized transactions; "all" re-sorts every transaction except ignored ones.
+   */
+  apply: async (mode: RuleApplyMode = "inbox"): Promise<{ categorized: number }> => {
+    const { data } = await client.post<{ categorized: number }>("/rules/apply", null, {
+      params: { apply_mode: mode },
+    });
     return data;
   },
 };

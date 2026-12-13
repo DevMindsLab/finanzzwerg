@@ -2,10 +2,10 @@ import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import toast from "react-hot-toast";
-import { Plus, Pencil, Trash2, Zap, ToggleLeft, ToggleRight } from "lucide-react";
+import { AlertTriangle, Plus, Pencil, RefreshCw, Trash2, Zap, ToggleLeft, ToggleRight } from "lucide-react";
 import { rulesApi } from "@/api/rules";
 import { categoriesApi } from "@/api/categories";
-import type { Rule, RuleCreate, RuleUpdate, MatchType } from "@/types";
+import type { Rule, RuleCreate, RuleUpdate, MatchType, RuleApplyMode } from "@/types";
 import Button from "@/components/ui/Button";
 import Modal from "@/components/ui/Modal";
 import Input from "@/components/ui/Input";
@@ -76,6 +76,9 @@ function RuleForm({
           {t("rules.label_active")}
         </label>
       </div>
+      <p className="rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs text-slate-500 dark:text-slate-400">
+        {t("rules.apply_mode_hint")}
+      </p>
       <div className="flex justify-end pt-2">
         <Button type="submit" loading={loading}>{t("rules.save")}</Button>
       </div>
@@ -88,6 +91,7 @@ export default function RulesPage() {
   const qc = useQueryClient();
   const [showCreate, setShowCreate] = useState(false);
   const [editRule, setEditRule] = useState<Rule | null>(null);
+  const [confirmApplyAll, setConfirmApplyAll] = useState(false);
 
   const { data: rules = [], isLoading } = useQuery({
     queryKey: ["rules"],
@@ -143,14 +147,26 @@ export default function RulesPage() {
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["rules"] }); toast.success(t("rules.deleted")); },
   });
 
+  // Backend default is apply_mode=inbox: only uncategorized transactions. "all" is the
+  // deliberate full re-apply and sits behind its own confirmation dialog.
   const applyMutation = useMutation({
-    mutationFn: rulesApi.applyAll,
-    onSuccess: ({ categorized }) => {
+    mutationFn: (mode: RuleApplyMode) => rulesApi.apply(mode),
+    onSuccess: ({ categorized }, mode) => {
       qc.invalidateQueries({ queryKey: ["inbox"] });
       qc.invalidateQueries({ queryKey: ["inbox-count"] });
+      // "all" can re-sort already categorized transactions → refresh the derived views too.
+      if (mode === "all") {
+        qc.invalidateQueries({ queryKey: ["transactions"] });
+        qc.invalidateQueries({ queryKey: ["dashboard"] });
+        qc.invalidateQueries({ queryKey: ["budgets"] });
+      }
       toast.success(t("rules.applied", { count: categorized }));
+      setConfirmApplyAll(false);
     },
+    onError: (err: Error) => toast.error(err.message),
   });
+
+  const applying = (mode: RuleApplyMode) => applyMutation.isPending && applyMutation.variables === mode;
 
   return (
     <div className="space-y-6">
@@ -162,7 +178,24 @@ export default function RulesPage() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="secondary" icon={<Zap className="w-4 h-4" />} loading={applyMutation.isPending} onClick={() => applyMutation.mutate()}>
+          <Button
+            variant="secondary"
+            icon={<Zap className="w-4 h-4" />}
+            loading={applying("inbox")}
+            disabled={applyMutation.isPending}
+            title={t("rules.apply_inbox_hint")}
+            onClick={() => applyMutation.mutate("inbox")}
+          >
+            {t("rules.apply_inbox")}
+          </Button>
+          <Button
+            variant="secondary"
+            icon={<RefreshCw className="w-4 h-4" />}
+            loading={applying("all")}
+            disabled={applyMutation.isPending}
+            title={t("rules.apply_all_hint")}
+            onClick={() => setConfirmApplyAll(true)}
+          >
             {t("rules.apply_all")}
           </Button>
           <Button icon={<Plus className="w-4 h-4" />} onClick={() => setShowCreate(true)}>
@@ -268,6 +301,37 @@ export default function RulesPage() {
             loading={updateMutation.isPending}
           />
         )}
+      </Modal>
+
+      <Modal
+        isOpen={confirmApplyAll}
+        onClose={() => { if (!applyMutation.isPending) setConfirmApplyAll(false); }}
+        title={t("rules.apply_all_confirm_title")}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setConfirmApplyAll(false)} disabled={applyMutation.isPending}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              icon={<RefreshCw className="w-4 h-4" />}
+              loading={applyMutation.isPending}
+              onClick={() => applyMutation.mutate("all")}
+            >
+              {t("rules.apply_all")}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          <p className="text-slate-600 dark:text-slate-400">{t("rules.apply_all_confirm_intro")}</p>
+          <div className="flex items-start gap-2 text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <p>{t("rules.apply_all_confirm_reassign")}</p>
+          </div>
+          <p className="text-slate-600 dark:text-slate-400">{t("rules.apply_all_confirm_ignored")}</p>
+        </div>
       </Modal>
     </div>
   );

@@ -169,7 +169,7 @@ export default function InboxPage() {
   });
 
   const applyRulesMutation = useMutation({
-    mutationFn: rulesApi.applyAll,
+    mutationFn: () => rulesApi.apply("inbox"),
     onSuccess: ({ categorized }) => {
       qc.invalidateQueries({ queryKey: ["inbox"] });
       qc.invalidateQueries({ queryKey: ["inbox-count"] });
