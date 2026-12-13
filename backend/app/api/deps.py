@@ -12,6 +12,7 @@ from app.database import SessionLocal
 from app.models.user import User
 from app.services.auth_service import auth_service
 from app.services.category_service import category_service
+from app.services.idempotency_service import IdempotencyClaim, idempotency_service
 from app.services.rate_limit_service import rate_limiter
 from app.services.token_service import ALL_SCOPES, PREFIX, has_valid_scopes, token_service
 
@@ -27,6 +28,9 @@ class AuthContext:
     actor: str  # "user" | "agent"
     token_id: int | None
     scopes: frozenset[str]
+    # The Idempotency-Key of an agent's write that carried one (None everywhere else); the transaction that
+    # claims the key row marks on it that this request owns the row (idempotency_service.IdempotencyClaim).
+    idempotency: IdempotencyClaim | None = None
 
     def has(self, scope: str) -> bool:
         return scope in self.scopes
@@ -71,6 +75,12 @@ def get_auth_context(
     An agent token that passed all of that counts against its rate limit: above
     it the request answers 429 with `Retry-After`. Nothing that failed on the
     way here counts, and a user session never does.
+
+    An `Idempotency-Key` is judged only for an agent and only for a write that
+    carries one (the middleware in app.main hashed the request and left the key
+    on `request.state`): its value answers 422 `invalid_idempotency_key`, a
+    valid one travels on the context to the write's transaction. A user
+    session's header is ignored entirely, as is one on a read.
     """
     if credentials is None:
         raise _unauthorized("Not authenticated.")
@@ -97,7 +107,11 @@ def get_auth_context(
                 "Rate limit exceeded.",
                 headers={"Retry-After": str(retry_after)},
             )
-        ctx = AuthContext(user=user, actor="agent", token_id=row.id, scopes=frozenset(scopes))
+        key = getattr(request.state, "idempotency_key", None)  # set by IdempotencyMiddleware, for a write with the header
+        claim = None if key is None else idempotency_service.for_request(key, request.state.idempotency_hash)
+        ctx = AuthContext(
+            user=user, actor="agent", token_id=row.id, scopes=frozenset(scopes), idempotency=claim
+        )
     else:
         user_id = decode_access_token(secret)
         if user_id is None:
