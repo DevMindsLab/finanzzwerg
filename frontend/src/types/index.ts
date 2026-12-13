@@ -81,6 +81,13 @@ export interface ApiTokenCreated extends ApiToken {
   token: string;
 }
 
+export interface TransactionCreate {
+  date: string; // YYYY-MM-DD
+  amount: string; // dot decimal separator, expenses negative
+  description: string;
+  category_id: number | null;
+}
+
 export interface TransactionListResponse {
   items: Transaction[];
   total: number;

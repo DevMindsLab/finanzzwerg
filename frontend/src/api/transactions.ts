@@ -4,6 +4,7 @@ import type {
   Transaction,
   TransactionCategorize,
   TransactionFilters,
+  TransactionCreate,
   TransactionListResponse,
 } from "@/types";
 
@@ -45,6 +46,11 @@ export const transactionsApi = {
       "/transactions/bulk-categorize",
       payload,
     );
+    return data;
+  },
+
+  create: async (payload: TransactionCreate): Promise<Transaction> => {
+    const { data } = await client.post<Transaction>("/transactions/", payload);
     return data;
   },
 
