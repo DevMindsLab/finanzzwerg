@@ -54,7 +54,7 @@ def create_rule(
         _apply_rules(db, ctx.user.id, apply_mode)
         return rule
     # Agents: the rule, the transactions the apply changes and their audit rows are one transaction.
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         try:
             rule = rule_service.create(session, data, ctx.user.id)
         except ValueError as exc:
@@ -100,7 +100,7 @@ def update_rule(
             raise HTTPException(status_code=404, detail="Rule not found.")
         _apply_rules(db, ctx.user.id, apply_mode)
         return rule
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         rule = rule_service.get_by_id(session, rule_id, ctx.user.id)
         if not rule:
             raise HTTPException(status_code=404, detail="Rule not found.")
@@ -127,7 +127,7 @@ def delete_rule(rule_id: int, request: Request, db: Session = DB, ctx: AuthConte
     if ctx.actor == "user":
         deleted = rule_service.delete(db, rule_id, ctx.user.id)
     else:
-        with agent_transaction(db) as session:
+        with agent_transaction(db, ctx) as session:
             rule = rule_service.get_by_id(session, rule_id, ctx.user.id)
             deleted = rule is not None
             if deleted:
@@ -155,7 +155,7 @@ def apply_rules(
 ):
     if ctx.actor == "user":
         return {"categorized": _apply_rules(db, ctx.user.id, apply_mode)}
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         applied = RuleApplyAudit()
         count = _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), len(applied.changes))

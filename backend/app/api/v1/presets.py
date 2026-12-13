@@ -36,7 +36,7 @@ def create_preset(
         )
     if ctx.actor == "user":
         return preset_service.create(db, data, ctx.user.id)
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         preset = preset_service.create(session, data, ctx.user.id)
         audit_rows(session, ctx, request, "preset.create", "preset", [(preset.id, None, capture_preset(preset))])
@@ -68,7 +68,7 @@ def update_preset(
             )
     if ctx.actor == "user":
         return preset_service.update(db, preset, data)
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         before = capture_preset(preset)
         updated = preset_service.update(session, preset, data)
@@ -112,7 +112,7 @@ def delete_preset(preset_id: int, request: Request, db: Session = DB, ctx: AuthC
     if ctx.actor == "user":
         preset_service.delete(db, preset)
         return
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         token = agent_token(session, ctx)
         check_delete(token)
         check_daily_writes(session, ctx.token_id, token, 1)

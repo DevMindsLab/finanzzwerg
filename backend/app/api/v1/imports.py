@@ -125,7 +125,7 @@ async def upload_csv(
         job = import_service.create_job(db, file_name, profile, ctx.user.id)
     else:
         # Only the start is the agent's write; the job itself runs later, on its own.
-        with agent_transaction(db) as session:
+        with agent_transaction(db, ctx) as session:
             check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             job = import_service.create_job(session, file_name, profile, ctx.user.id)
             audit_rows(session, ctx, request, "import.start", "import_job", [(job.id, None, {"filename": file_name})])

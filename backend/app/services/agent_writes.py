@@ -1,11 +1,13 @@
-"""The write path of an agent token: the change and its audit rows in ONE transaction.
+"""The write path of an agent token: the change and its audit rows in ONE transaction, one write at a time.
 
 Services commit by themselves. For an agent request the router hands them a
 session whose `commit()` only flushes (`agent_transaction`), adds the audit
-rows, and commits once; any exception rolls the whole write back. The capture
-helpers turn a row into plain data (amounts as decimal strings, dates as ISO)
-for the `before` and `after` of an entry: every field the API can set, plus
-what a restore of a deleted row needs.
+rows, and commits once; any exception rolls the whole write back. The
+transaction starts by locking the token's row (`lock_token`), so the writes of
+one token run one after another and each counts the rows the last one
+committed. The capture helpers turn a row into plain data (amounts as decimal
+strings, dates as ISO) for the `before` and `after` of an entry: every field
+the API can set, plus what a restore of a deleted row needs.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.api_token import ApiToken
@@ -93,9 +96,11 @@ class FlushOnlySession:
 
 
 @contextmanager
-def agent_transaction(db: Session) -> Iterator[FlushOnlySession]:
-    """Yield the flush-only view of `db`: committed once after the audit rows, rolled back on any exception."""
+def agent_transaction(db: Session, ctx: AuthContext) -> Iterator[FlushOnlySession]:
+    """The transaction of one agent write: the token's row locked first, then the flush-only view of `db`,
+    committed once after the audit rows, rolled back on any exception (which releases the lock too)."""
     try:
+        lock_token(db, ctx)
         yield FlushOnlySession(db)
         db.commit()
     except BaseException:
@@ -103,8 +108,32 @@ def agent_transaction(db: Session) -> Iterator[FlushOnlySession]:
         raise
 
 
+def lock_token(db: Session, ctx: AuthContext) -> ApiToken:
+    """The acting token's row, locked until this transaction ends, read as it is committed now.
+
+    `SELECT … FOR UPDATE` on that row: a second write of the same token waits
+    here until the first one has committed or rolled back, and only then counts
+    the committed rows (a plain `db.get` hands back the identity-map instance
+    without any SQL, and takes no lock). The row is read afresh
+    (`populate_existing`): the limits judged in this transaction are the ones
+    committed at the moment the write is serialized, not the ones `verify`
+    loaded before the request waited for the lock. Nothing of the request is
+    pending on the row, since the `last_used_at` refresh of `token_service.verify`
+    is committed there, before the handler starts.
+    """
+    if ctx.token_id is None:
+        raise ValueError("Only an agent context with its token row has limits.")
+    token = db.execute(
+        select(ApiToken).where(ApiToken.id == ctx.token_id).with_for_update().execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if token is None:
+        raise ValueError("The row of the acting token is gone.")
+    return token
+
+
 def agent_token(db: Session, ctx: AuthContext) -> ApiToken:
-    """The row of the acting token, for its limits."""
+    """The row of the acting token, for its limits: the one `lock_token` locked and read at the start of the
+    transaction (a plain get, no further SQL)."""
     token = None if ctx.token_id is None else db.get(ApiToken, ctx.token_id)
     if token is None:
         raise ValueError("Only an agent context with its token row has limits.")

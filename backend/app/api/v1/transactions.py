@@ -131,7 +131,7 @@ def create_transaction(
     if ctx.actor == "user":
         return transaction_service.create_manual(db, data, ctx.user.id)
     # Agents: the transaction and its audit entry are one transaction (agent_writes).
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         txn = transaction_service.create_manual(session, data, ctx.user.id)
         audit_rows(session, ctx, request, "transaction.create", "transaction", [(txn.id, None, capture_transaction(txn))])
@@ -280,7 +280,7 @@ def update_transaction(
     if ctx.actor == "user":
         txn = transaction_service.update(db, txn_id, data, ctx.user.id)
     else:
-        with agent_transaction(db) as session:
+        with agent_transaction(db, ctx) as session:
             txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
             if txn is not None:
                 check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
@@ -340,7 +340,7 @@ def categorize_transaction(
         if rule_create is not None:
             rule_service.create(db, rule_create, ctx.user.id)
         return txn
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
         if not txn:
             raise HTTPException(status_code=404, detail="Transaction not found.")
@@ -372,7 +372,7 @@ def bulk_categorize(
     require_owned_category(db, data.category_id, ctx.user.id)
     if ctx.actor == "user":
         return {"updated": transaction_service.bulk_categorize(db, data, ctx.user.id)}
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         # The bulk UPDATE bypasses the identity map, so the rows are read before
         # and (expired, fresh) after it for the audit entries.
         token = agent_token(session, ctx)
@@ -400,7 +400,7 @@ def delete_transaction(txn_id: int, request: Request, db: Session = DB, ctx: Aut
     if ctx.actor == "user":
         deleted = transaction_service.delete(db, txn_id, ctx.user.id)
     else:
-        with agent_transaction(db) as session:
+        with agent_transaction(db, ctx) as session:
             txn = transaction_service.get_by_id(session, txn_id, ctx.user.id)
             deleted = txn is not None
             if deleted:

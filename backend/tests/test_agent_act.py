@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 
-from agent_helpers import REQUEST_ID, actions, agent, audit_count, entries
+from agent_helpers import REQUEST_ID, actions, agent, audit_count, entries, walk_the_write_surface
 from app.core.csv_parser import _compute_hash
 from app.models.transaction import Transaction
 from app.schemas.import_job import CSVProfile
@@ -544,32 +544,8 @@ WALK = [
 def test_every_write_endpoint_of_an_agent_leaves_its_audit_action(client, make_user, db):
     email, jwt = make_user()
     writer = agent(db, email, limits={"allow_delete": True})
-    food = create_category(client, jwt, "Food")
-    created = client.post(f"{TXNS}/", headers=writer.headers, json=_payload()).json()
-    assert client.patch(f"{TXNS}/{created['id']}", headers=writer.headers, json={"description": "Tea"}).status_code == 200
-    assert client.post(f"{TXNS}/{created['id']}/categorize", headers=writer.headers, json={"category_id": food["id"]}).status_code == 200
-    assert client.post(f"{TXNS}/bulk-categorize", headers=writer.headers, json={"transaction_ids": [created["id"]], "category_id": food["id"]}).status_code == 200
-    # A manual entry never runs the rules: "coffee" waits in the inbox for the rule the agent creates.
-    waiting = client.post(f"{TXNS}/", headers=auth(jwt), json=_payload(date="2026-01-06", description="coffee")).json()
-    rule = client.post(f"{API}/rules/", headers=writer.headers, json={"name": "coffee", "pattern": "cof", "category_id": food["id"]})
-    assert rule.status_code == 201, rule.text
-    drinks = client.post(f"{API}/categories/", headers=writer.headers, json={"name": "Drinks"}).json()
-    assert client.patch(f"{API}/rules/{rule.json()['id']}", headers=writer.headers, params={"apply_mode": "all"}, json={"category_id": drinks["id"]}).status_code == 200
-    assert client.post(f"{API}/rules/apply", headers=writer.headers).json() == {"categorized": 0}  # nothing left in the inbox
-    assert client.delete(f"{API}/rules/{rule.json()['id']}", headers=writer.headers).status_code == 204
-    other = client.post(f"{API}/categories/", headers=writer.headers, json={"name": "Spare"}).json()
-    assert client.patch(f"{API}/categories/{other['id']}", headers=writer.headers, json={"color": "#00ff00"}).status_code == 200
-    budget = client.post(f"{API}/budgets/", headers=writer.headers, json={"category_id": other["id"], "amount": "200.00"})
-    assert budget.status_code == 201, budget.text
-    assert client.put(f"{API}/budgets/{budget.json()['id']}", headers=writer.headers, json={"amount": "240.00"}).status_code == 200
-    assert client.delete(f"{API}/budgets/{budget.json()['id']}", headers=writer.headers).status_code == 204
-    preset = client.post(f"{API}/presets/", headers=writer.headers, json={"name": "bank", "profile": {"delimiter": ";"}})
-    assert preset.status_code == 201, preset.text
-    assert client.put(f"{API}/presets/{preset.json()['id']}", headers=writer.headers, json={"name": "sparkasse"}).status_code == 200
-    assert client.delete(f"{API}/presets/{preset.json()['id']}", headers=writer.headers).status_code == 204
-    upload_csv(client, writer.secret, [["2026-01-07", "-1.00", "Supermarkt"]], headers=writer.headers)
-    assert client.delete(f"{TXNS}/{waiting['id']}", headers=writer.headers).status_code == 204
-    assert client.delete(f"{API}/categories/{drinks['id']}", headers=writer.headers).status_code == 204
+
+    walk_the_write_surface(client, writer.headers, jwt)
 
     rows = entries(db, writer.token.id)
     assert [(r.action, r.resource_type) for r in rows] == WALK

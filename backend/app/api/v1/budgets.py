@@ -53,7 +53,7 @@ def create_budget(
     if ctx.actor == "user":
         budget = budget_service.create(db, data, ctx.user.id)
     else:
-        with agent_transaction(db) as session:
+        with agent_transaction(db, ctx) as session:
             check_budget_change(agent_token(session, ctx), None, data.amount)
             check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             budget = budget_service.create(session, data, ctx.user.id)
@@ -79,7 +79,7 @@ def update_budget(
     if ctx.actor == "user":
         updated = budget_service.update(db, budget, data)
     else:
-        with agent_transaction(db) as session:
+        with agent_transaction(db, ctx) as session:
             check_budget_change(agent_token(session, ctx), budget.amount, data.amount)
             check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             before = capture_budget(budget)
@@ -102,7 +102,7 @@ def delete_budget(budget_id: int, request: Request, db: Session = DB, ctx: AuthC
     if ctx.actor == "user":
         budget_service.delete(db, budget)
         return
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         token = agent_token(session, ctx)
         check_delete(token)
         check_daily_writes(session, ctx.token_id, token, 1)

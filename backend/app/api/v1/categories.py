@@ -58,7 +58,7 @@ def create_category(
         )
     if ctx.actor == "user":
         return category_service.create(db, data, ctx.user.id)
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         cat = category_service.create(session, data, ctx.user.id)
         audit_rows(session, ctx, request, "category.create", "category", [(cat.id, None, capture_category(cat))])
@@ -103,7 +103,7 @@ def update_category(
     if ctx.actor == "user":
         cat = category_service.update(db, category_id, data, ctx.user.id)
     else:
-        with agent_transaction(db) as session:
+        with agent_transaction(db, ctx) as session:
             cat = category_service.get_by_id(session, category_id, ctx.user.id)
             if cat is not None:
                 check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
@@ -136,7 +136,7 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
     # The delete reaches further than the category: its transactions go back to
     # the inbox, and the database removes its rules and its budget. Each of those
     # rows gets its own entry, next to the category's, so an undo can restore them.
-    with agent_transaction(db) as session:
+    with agent_transaction(db, ctx) as session:
         token = agent_token(session, ctx)
         check_delete(token)
         before = capture_category(cat)
