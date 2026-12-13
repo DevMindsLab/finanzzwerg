@@ -2,10 +2,12 @@
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.testclient import TestClient
 from sqlalchemy import update
 
 from app.api.deps import USER_SCOPES, get_auth_context
 from app.database import SessionLocal
+from app.main import app
 from app.models import ApiToken
 from app.services.auth_service import auth_service
 from app.services.token_service import token_service
@@ -137,6 +139,24 @@ def test_agent_token_cannot_reach_tokens(client, make_user, db):
 
     assert response.status_code == 403  # not 404: the guard answers before the route would
     assert response.json()["detail"] == "Not allowed with an agent token."
+
+def test_guard_judges_the_routed_path_not_the_root_path(client, make_user, db):
+    """Behind a reverse proxy the URL carries the root_path; the guard must see the path routing sees."""
+    email, jwt = make_user()
+    read_only = agent_token(db, email, ["read"])
+    writer = agent_token(db, email, ["read", "write:categories"])
+
+    with TestClient(app, root_path="/fzw", raise_server_exceptions=False) as proxied:
+        me = proxied.get("/fzw/api/v1/auth/me", headers=auth(read_only))
+        write = proxied.post("/fzw/api/v1/categories/", headers=auth(read_only), json={"name": "Agent attempt"})
+
+        assert me.status_code == 403  # the NEVER prefix still counts
+        assert me.json()["detail"] == "Not allowed with an agent token."
+        assert write.status_code == 403
+        assert write.json()["detail"] == "Token lacks scope 'write:categories'."
+        # And the same tokens get what their scopes allow, as without the proxy.
+        assert proxied.post("/fzw/api/v1/categories/", headers=auth(writer), json={"name": "Agent made"}).status_code == 201
+        assert proxied.get("/fzw/api/v1/auth/me", headers=auth(jwt)).status_code == 200
 
 
 def test_user_jwt_still_works_unchanged(client, make_user):

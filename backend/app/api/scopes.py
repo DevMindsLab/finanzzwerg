@@ -1,5 +1,6 @@
 """Scope guard: user sessions pass, agent tokens are held to their scopes."""
 from fastapi import Depends, HTTPException, Request, status
+from starlette.routing import get_route_path
 
 from app.api.deps import AuthContext, get_auth_context
 
@@ -21,7 +22,8 @@ def scope_guard(request: Request, ctx: AuthContext = Depends(get_auth_context)) 
     """Users pass; agents need `read` for reads and the resource scope for writes."""
     if ctx.actor == "user":
         return
-    path = request.url.path
+    # The routed path, without a root_path the reverse proxy adds to request.url.path.
+    path = get_route_path(request.scope)
     if path.startswith(NEVER_FOR_AGENTS):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NOT_FOR_AGENTS)
     if request.method in READ_METHODS:
