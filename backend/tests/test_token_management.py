@@ -6,7 +6,7 @@ from datetime import datetime
 import pytest
 
 from app.database import SessionLocal
-from app.models import ApiToken, AuditLog
+from app.models import ApiToken, AuditLog, User
 from app.services.audit_service import audit_service
 from app.services.auth_service import auth_service
 from app.services.token_service import token_service
@@ -267,3 +267,25 @@ def test_agent_token_cannot_list_tokens(client, make_user, db):
 
     assert response.status_code == 403
     assert response.json()["detail"] == "Not allowed with an agent token."
+
+
+def test_token_row_vanishing_before_the_context_is_built_is_401(client, make_user, db, monkeypatch):
+    """The owner deletes the account right after the throttle write; the context's first read of the row finds it gone."""
+    email, _ = make_user()
+    user = auth_service.get_by_email(db, email)
+    secret = token_service.create(db, user.id, "cli", ["read"], None)[1]
+    real_verify = token_service.verify
+
+    def verify_then_the_owner_leaves(session, candidate):
+        row = real_verify(session, candidate)  # commits the throttle write, so the row is expired afterwards
+        with SessionLocal() as other:  # the DELETE /auth/me request runs on its own connection
+            auth_service.delete_account(other, other.get_one(User, user.id), PASSWORD)
+        return row
+
+    monkeypatch.setattr(token_service, "verify", verify_then_the_owner_leaves)
+
+    response = client.get(f"{API}/transactions/", headers=auth(secret))
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or revoked token."
+    assert response.headers["WWW-Authenticate"] == "Bearer"
