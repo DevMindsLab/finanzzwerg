@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 
 
 class AuditEntryResponse(BaseModel):
@@ -18,6 +18,14 @@ class AuditEntryResponse(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class UndoSinceRequest(BaseModel):
+    """Undo everything from this audit entry on: a row of that id or a higher one, the unit counted as a whole."""
+
+    # Strict on purpose (like TokenCreate.expires_in_days): the id is a whole number, and "5", 5.0 or true are
+    # refused instead of being read as 5.
+    audit_id: StrictInt = Field(ge=1)
 
 
 class UndoResult(BaseModel):

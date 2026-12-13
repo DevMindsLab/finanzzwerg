@@ -39,7 +39,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from fastapi import status
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -143,8 +143,42 @@ def load_unit(db: Session, entry: AuditLog) -> Unit:
             AuditLog.created_at == entry.created_at,
         )
         .order_by(AuditLog.id)
+        .execution_options(populate_existing=True)  # read afresh under the token lock, not from the identity map
     ).scalars()
     return Unit(list(rows))
+
+
+def group_units(rows: list[AuditLog]) -> list[Unit]:
+    """The units among agent audit rows: by token, request_id and created_at, each oldest row first."""
+    groups: dict[tuple, list[AuditLog]] = {}
+    for row in rows:
+        groups.setdefault((row.api_token_id, row.request_id, row.created_at), []).append(row)
+    return [Unit(sorted(group, key=lambda row: row.id)) for group in groups.values()]
+
+
+# Sentinels for the NULL-safe unit key: api_token_id is a positive integer, request_id matches ^[A-Za-z0-9_-]{8,64}$
+# when set, so -1 and "" stand for "null" inside a tuple comparison (IN never matches NULL).
+_UNIT_KEY = tuple_(func.coalesce(AuditLog.api_token_id, -1), func.coalesce(AuditLog.request_id, ""), AuditLog.created_at)
+
+
+def unit_key(row: AuditLog) -> tuple:
+    return (row.api_token_id if row.api_token_id is not None else -1, row.request_id if row.request_id is not None else "", row.created_at)
+
+
+def units_since(db: Session, user_id: int, audit_id: int) -> list[Unit]:
+    """Every agent unit of the user with a row whose id is `audit_id` or a higher one, newest unit first (by its
+    newest row). A unit counts as a whole even when `audit_id` points into its middle: the rows at or above
+    `audit_id` name the units, and every row of those units is loaded, the older ones below `audit_id` included."""
+    agents = select(AuditLog).where(AuditLog.user_id == user_id, AuditLog.actor == "agent")
+    reaching = db.execute(agents.where(AuditLog.id >= audit_id)).scalars().all()
+    if not reaching:
+        return []
+    rows = db.execute(
+        agents.where(_UNIT_KEY.in_([unit_key(row) for row in reaching]))
+        .order_by(AuditLog.id)
+        .execution_options(populate_existing=True)  # under the token locks: the markers as committed now
+    ).scalars()
+    return sorted(group_units(list(rows)), key=lambda unit: unit.rows[-1].id, reverse=True)
 
 
 def ordered_rows(unit: Unit) -> list[AuditLog]:
@@ -336,11 +370,13 @@ def apply_unit(db: Session, ctx: AuthContext, unit: Unit, request_id: str) -> Au
     return undo_entry
 
 
-def lock_token(db: Session, token_id: int | None) -> None:
-    """Lock a token's row, the lock an agent write takes first of all, so a write of that token waits until the
-    undo has committed or rolled back. A token that is gone left its rows with a null api_token_id: nothing to lock."""
-    if token_id is not None:
-        db.execute(select(ApiToken).where(ApiToken.id == token_id).with_for_update())
+def lock_tokens(db: Session, token_ids: list[int | None]) -> None:
+    """Lock the tokens' rows, ascending id, the lock an agent write takes first of all, so a write of one of
+    those tokens waits until the undo has committed or rolled back. A token that is gone left its rows with a
+    null api_token_id: nothing to lock."""
+    ids = sorted({token_id for token_id in token_ids if token_id is not None})
+    if ids:
+        db.execute(select(ApiToken).where(ApiToken.id.in_(ids)).order_by(ApiToken.id).with_for_update())
 
 
 def as_http_error(exc: Exception) -> Exception:
@@ -367,7 +403,7 @@ def undo_entry(db: Session, ctx: AuthContext, request: Request, entry_id: int) -
     try:
         # The lock first, then the unit read afresh under it: a second undo of the same unit that waited here
         # sees the markers the first one committed (already undone), not the rows from before the wait.
-        lock_token(db, entry.api_token_id)
+        lock_tokens(db, [entry.api_token_id])
         unit = load_unit(db, entry)
         if unit.undone:
             raise AlreadyUndone()
@@ -379,3 +415,30 @@ def undo_entry(db: Session, ctx: AuthContext, request: Request, entry_id: int) -
         db.rollback()
         raise as_http_error(exc) from exc
     return {"undone": 1, "skipped": 0}
+
+
+def undo_since(db: Session, ctx: AuthContext, request: Request, audit_id: int) -> dict:
+    """POST /audit/undo-since: every agent unit of the caller with a row of that id or a higher one, newest unit
+    first, all in one transaction. A conflict anywhere rolls back everything and names the entry; `undone`
+    counts the units undone, `skipped` the ones already undone or not undoable in principle."""
+    anchor = db.execute(select(AuditLog).where(AuditLog.id == audit_id, AuditLog.user_id == ctx.user.id)).scalar_one_or_none()
+    if anchor is None:
+        raise ApiError(status.HTTP_404_NOT_FOUND, "not_found", NOT_FOUND)
+    undone = skipped = 0
+    try:
+        # The units are named before the lock (which token rows to lock); each unit's rows are read afresh
+        # under it by its checks, so a unit undone meanwhile is judged by what is committed now.
+        units = units_since(db, ctx.user.id, audit_id)
+        lock_tokens(db, [unit.rows[0].api_token_id for unit in units])
+        units = units_since(db, ctx.user.id, audit_id)
+        for unit in units:
+            if unit.undone or not unit.undoable:
+                skipped += 1
+                continue
+            apply_unit(db, ctx, unit, request.state.request_id)
+            undone += 1
+        db.commit()
+    except BaseException as exc:
+        db.rollback()
+        raise as_http_error(exc) from exc
+    return {"undone": undone, "skipped": skipped}

@@ -653,9 +653,10 @@ def test_an_agent_token_answers_403_on_both_routes(client, make_user, db):
     txn, food, entry = categorized_pair(client, jwt, db, writer)
 
     one = client.post(f"{API}/audit/{entry.id}/undo", headers=writer.headers)
+    many = client.post(f"{API}/audit/undo-since", headers=writer.headers, json={"audit_id": entry.id})
 
-    assert one.status_code == 403, one.text
-    assert one.json()["detail"] == "Not allowed with an agent token."
+    assert one.status_code == 403 and many.status_code == 403, (one.text, many.text)
+    assert one.json()["detail"] == many.json()["detail"] == "Not allowed with an agent token."
     assert txn_row(db, txn["id"]).category_id == food["id"]
 
 
@@ -676,6 +677,214 @@ def test_undo_takes_no_body_and_a_non_numeric_id_is_the_frameworks_422(client, m
     _, jwt = make_user()
     response = client.post(f"{API}/audit/not-a-number/undo", headers=auth(jwt))
     assert response.status_code == 422 and response.json()["detail"][0]["loc"] == ["path", "entry_id"], response.text
+
+
+# ── POST /audit/undo-since ───────────────────────────────────────────────────
+
+
+def ignored_after_categorize(client, jwt, db, writer):
+    """Two agent requests on one transaction: categorize into Kiosk, then ignore. (txn, kiosk, first entry, second entry)."""
+    txn, kiosk, first = categorized_pair(client, jwt, db, writer)
+    assert client.patch(f"{TXNS}/{txn['id']}", headers=writer.headers, json={"status": "ignored"}).status_code == 200
+    second = entry_by_action(db, writer.token.id, "transaction.update")
+    assert (second.before["status"], second.after["status"]) == ("categorized", "ignored")
+    return txn, kiosk, first, second
+
+
+def test_undo_since_reverts_in_reverse_order(client, make_user, db):
+    """Categorize, then ignore, undone from the categorize on: the newest unit first (the ignore), then the older
+    one, so each is judged against the state its action left. The transaction is exactly as before the first request."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, kiosk, first, second = ignored_after_categorize(client, jwt, db, writer)
+    before = {**agent_writes.capture_transaction(txn_row(db, txn["id"])), "category_id": None, "status": "uncategorized"}
+    units = {first.id, second.id}
+
+    response = undo_since(client, jwt, first.id)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"undone": 2, "skipped": 0}
+    assert agent_writes.capture_transaction(txn_row(db, txn["id"])) == before
+    marked = undo_rows(db, writer.user.id)
+    assert [m.resource_id for m in marked] == [str(second.id), str(first.id)]  # newest unit first
+    assert [m.after for m in marked] == [{"undone_entry_ids": [second.id]}, {"undone_entry_ids": [first.id]}]
+    assert {m.request_id for m in marked} == {response.headers["X-Request-ID"]}
+    assert [(m.actor, m.api_token_id) for m in marked] == [("user", None)] * 2
+    by_id = {r.id: r for r in agent_rows(db, writer.token.id)}
+    assert {by_id[i].undone_by_entry_id for i in units} == {m.id for m in marked}
+    assert all(by_id[i].undone_at is not None for i in units)
+    # The same range again: both units are already undone.
+    assert undo_since(client, jwt, first.id).json() == {"undone": 0, "skipped": 2}
+    assert len(undo_rows(db, writer.user.id)) == 2
+
+
+def test_undo_since_reports_skipped(client, make_user, db):
+    """An import.start unit inside the range is skipped (no inverse) and an already undone unit is skipped; the
+    rest is undone. Counted in units."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, kiosk, first, second = ignored_after_categorize(client, jwt, db, writer)
+    assert undo(client, jwt, second.id).json() == {"undone": 1, "skipped": 0}  # the newest unit, undone before
+    upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]], headers=writer.headers)
+    start = entry_by_action(db, writer.token.id, "import.start")
+    third = client.post(f"{TXNS}/", headers=writer.headers, json=_payload(date="2026-03-01", description="created after"))
+    assert third.status_code == 201, third.text
+    created = entry_by_action(db, writer.token.id, "transaction.create")
+    assert first.id < second.id < start.id < created.id
+    assert len(client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"]) == 3
+
+    response = undo_since(client, jwt, first.id)
+
+    assert response.status_code == 200, response.text
+    # undone: first (categorize) and the created transaction; skipped: second (already undone) and import.start.
+    assert response.json() == {"undone": 2, "skipped": 2}
+    row = txn_row(db, txn["id"])
+    assert (row.category_id, row.status.value) == (None, "uncategorized")  # first undone; second was already
+    assert txn_row(db, third.json()["id"]) is None
+    marked = undo_rows(db, writer.user.id)
+    assert [m.resource_id for m in marked] == [str(second.id), str(created.id), str(first.id)]
+    assert agent_rows(db, writer.token.id)[[r.id for r in agent_rows(db, writer.token.id)].index(start.id)].undone_at is None
+    assert len(client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"]) == 2  # the imported row stays
+    # A range of nothing but skipped units.
+    assert undo_since(client, jwt, start.id).json() == {"undone": 0, "skipped": 2}
+
+
+def test_undo_since_with_one_conflicting_unit_changes_nothing_at_all(client, make_user, db):
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, kiosk, first, second = ignored_after_categorize(client, jwt, db, writer)
+    other = client.post(f"{TXNS}/", headers=writer.headers, json=_payload(date="2026-03-01", description="another"))
+    assert other.status_code == 201, other.text
+    # The user edits the row of the newest unit: its undo conflicts, and the older unit must not be undone either.
+    assert client.patch(f"{TXNS}/{txn['id']}", headers=auth(jwt), json={"description": "Edited"}).status_code == 200
+    rows_before = [(r.id, r.action, r.undone_at) for r in all_rows(db, writer.user.id)]
+
+    response = undo_since(client, jwt, first.id)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": f"Entry {second.id} cannot be undone: the row changed since.",
+        "code": "undo_conflict",
+        "request_id": response.headers["X-Request-ID"],
+    }
+    assert txn_row(db, other.json()["id"]) is not None  # the newest unit (a create) would have been deleted
+    row = txn_row(db, txn["id"])
+    assert (row.category_id, row.status.value, row.description) == (kiosk["id"], "ignored", "Edited")
+    assert undo_rows(db, writer.user.id) == []
+    assert [(r.id, r.action, r.undone_at) for r in all_rows(db, writer.user.id)] == rows_before
+
+
+def test_undo_since_counts_a_unit_as_a_whole_from_its_middle(client, make_user, db):
+    """audit_id pointing into the middle of a unit still undoes the whole unit, and the older ones before it."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    food = create_category(client, jwt, "Kiosk")
+    ids = [manual(client, jwt, date=f"2026-01-0{i}", description=f"coffee {i}")["id"] for i in (5, 6, 7)]
+    assert client.post(f"{TXNS}/bulk-categorize", headers=writer.headers, json={"transaction_ids": ids, "category_id": food["id"]}).status_code == 200
+    unit = agent_rows(db, writer.token.id)
+    assert len(unit) == 3
+
+    response = undo_since(client, jwt, unit[1].id)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"undone": 1, "skipped": 0}
+    assert all(txn_row(db, i).category_id is None for i in ids)
+    marked, = undo_rows(db, writer.user.id)
+    assert marked.after == {"undone_entry_ids": [r.id for r in unit]} and marked.resource_id == str(unit[0].id)
+    # From the newest row of the unit on: the unit still counts as a whole, so it counts (already undone).
+    assert undo_since(client, jwt, unit[2].id).json() == {"undone": 0, "skipped": 1}
+
+
+def test_undo_since_answers_404_for_an_unknown_or_foreign_audit_id(client, make_user, db):
+    email, jwt = make_user()
+    _, other_jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, kiosk, first, second = ignored_after_categorize(client, jwt, db, writer)
+
+    for caller, target in ((jwt, 999_999), (other_jwt, first.id), (other_jwt, 999_999)):
+        response = undo_since(client, caller, target)
+        assert response.status_code == 404, response.text
+        assert response.json() == {"detail": "Entry not found.", "code": "not_found", "request_id": response.headers["X-Request-ID"]}
+    assert txn_row(db, txn["id"]).status.value == "ignored"
+    assert undo_rows(db, writer.user.id) == []
+
+
+def test_undo_since_from_a_user_entry_still_reaches_the_agent_rows_above_it(client, make_user, db):
+    """The anchor only has to belong to the caller: one of the user's own entries below agent units is a valid
+    starting point, and the user's rows in the range are not units (they are never counted)."""
+    email, jwt = make_user()
+    created = client.post(f"{API}/tokens/", headers=auth(jwt), json={"name": "cli", "scopes": ["read"], "password": PASSWORD})
+    assert created.status_code == 201, created.text
+    writer = fresh_agent(db, email)
+    txn, kiosk, first, second = ignored_after_categorize(client, jwt, db, writer)
+    own = next(e for e in all_rows(db, writer.user.id) if e.action == "token.create")
+    assert own.actor == "user" and own.id < first.id
+
+    response = undo_since(client, jwt, own.id)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"undone": 2, "skipped": 0}
+    assert txn_row(db, txn["id"]).status.value == "uncategorized"
+
+
+@pytest.mark.parametrize("body", [{}, {"audit_id": 0}, {"audit_id": -1}, {"audit_id": "3"}, {"audit_id": 1.5}, {"audit_id": None}, {"audit_id": True}])
+def test_undo_since_refuses_an_audit_id_that_is_not_a_whole_number_from_one(client, make_user, body):
+    _, jwt = make_user()
+
+    response = client.post(f"{API}/audit/undo-since", headers=auth(jwt), json=body)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "audit_id"]
+
+
+def test_undo_since_ignores_an_extra_key_beside_the_audit_id(client, make_user, db):
+    """The body names one key; a client that sends more gets the route's answer, not a refusal of the extra."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, kiosk, first, second = ignored_after_categorize(client, jwt, db, writer)
+
+    response = client.post(f"{API}/audit/undo-since", headers=auth(jwt), json={"audit_id": first.id, "extra": "x"})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"undone": 2, "skipped": 0}
+
+
+def test_undo_since_locks_the_token_rows_in_ascending_order(client, make_user, db):
+    """Two tokens' units in one range: both token rows are locked first, ascending id, before any data row."""
+    from sqlalchemy import event
+
+    email, jwt = make_user()
+    first_agent = fresh_agent(db, email)
+    second_agent = fresh_agent(db, email)
+    t_one = manual(client, jwt, date="2026-01-05", description="one")
+    t_two = manual(client, jwt, date="2026-01-06", description="two")
+    assert client.post(f"{TXNS}/{t_one['id']}/categorize", headers=first_agent.headers, json={"category_id": create_category(client, jwt, "Kiosk")["id"]}).status_code == 200
+    assert client.post(f"{TXNS}/{t_two['id']}/categorize", headers=second_agent.headers, json={"category_id": create_category(client, jwt, "Food")["id"]}).status_code == 200
+    statements: list[str] = []
+    recorded: list[tuple] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(" ".join(statement.split()))
+        recorded.append((statement, parameters))
+
+    event.listen(db.get_bind(), "before_cursor_execute", record)
+    try:
+        start = entry_by_action(db, first_agent.token.id, "transaction.categorize").id
+        response = undo_since(client, jwt, start)
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", record)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"undone": 2, "skipped": 0}
+    token_locks = [s for s in statements if "FROM api_tokens" in s and "FOR UPDATE" in s]
+    # One statement for both tokens, ascending id, before the first data row is locked.
+    assert len(token_locks) == 1, token_locks
+    assert " api_tokens.id IN (" in token_locks[0] and token_locks[0].endswith("ORDER BY api_tokens.id FOR UPDATE")
+    first_data = next(i for i, s in enumerate(statements) if "FROM transactions" in s and "FOR UPDATE" in s)
+    assert statements.index(token_locks[0]) < first_data
+    # The two tokens, in ascending order, in the parameters of that statement.
+    lock_call = next(c for c in recorded if "FROM api_tokens" in c[0] and "FOR UPDATE" in c[0])
+    assert list(lock_call[1].values()) == sorted([first_agent.token.id, second_agent.token.id])
 
 
 # ── Concurrency ───────────────────────────────────────────────────────────────
