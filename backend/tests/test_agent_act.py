@@ -1,7 +1,13 @@
 """Agent writes: one audit row per affected row with the state before and after, committed with the change."""
+from datetime import date
+from decimal import Decimal
+
 import pytest
 
 from agent_helpers import REQUEST_ID, actions, agent, audit_count, entries
+from app.core.csv_parser import _compute_hash
+from app.models.transaction import Transaction
+from app.schemas.import_job import CSVProfile
 from app.services.audit_service import audit_service
 from app.services.transaction_service import transaction_service
 from helpers import API, auth, create_category, list_transactions, upload_csv
@@ -24,6 +30,20 @@ def _payload(**overrides) -> dict:
     return {"date": "2026-01-05", "amount": "-12.50", "description": "Coffee", "category_id": None, **overrides}
 
 
+def _state(**overrides) -> dict:
+    """What an audit row captures for the manual "Coffee" row (`_payload`): every field a restore needs."""
+    return {
+        "date": "2026-01-05",
+        "amount": "-12.50",
+        "description": "Coffee",
+        "category_id": None,
+        "status": "uncategorized",
+        "hash": _compute_hash(date(2026, 1, 5), Decimal("-12.50"), "Coffee"),
+        "import_job_id": None,
+        **overrides,
+    }
+
+
 # ── Transactions: create, update, delete ─────────────────────────────────────
 
 
@@ -38,13 +58,7 @@ def test_create_transaction_writes_one_row_with_the_new_state(client, make_user,
     assert (entry.user_id, entry.actor, entry.api_token_id) == (writer.user.id, "agent", writer.token.id)
     assert (entry.action, entry.resource_type, entry.resource_id) == ("transaction.create", "transaction", str(response.json()["id"]))
     assert entry.before is None
-    assert entry.after == {
-        "date": "2026-01-05",
-        "amount": "-12.50",
-        "description": "Coffee",
-        "category_id": None,
-        "status": "uncategorized",
-    }
+    assert entry.after == _state()
     assert entry.request_id == REQUEST_ID
 
 
@@ -58,8 +72,8 @@ def test_update_transaction_writes_before_and_after(client, make_user, db):
     assert response.status_code == 200, response.text
     entry = entries(db, writer.token.id)[-1]
     assert (entry.action, entry.resource_id) == ("transaction.update", str(created["id"]))
-    assert entry.before == {"date": "2026-01-05", "amount": "-12.50", "description": "Coffee", "category_id": None, "status": "uncategorized"}
-    assert entry.after == {"date": "2026-01-05", "amount": "-13.00", "description": "Tea", "category_id": None, "status": "uncategorized"}
+    assert entry.before == _state()
+    assert entry.after == _state(amount="-13.00", description="Tea", hash=_compute_hash(date(2026, 1, 5), Decimal("-13.00"), "Tea"))
 
 
 def test_update_that_unlinks_the_category_shows_it(client, make_user, db):
@@ -87,7 +101,7 @@ def test_delete_transaction_writes_the_state_before_and_null_after(client, make_
     assert actions(db, writer.token.id) == ["transaction.create", "transaction.delete"]
     entry = entries(db, writer.token.id)[1]
     assert (entry.action, entry.resource_id, entry.after) == ("transaction.delete", str(created["id"]), None)
-    assert entry.before == {"date": "2026-01-05", "amount": "-12.50", "description": "Coffee", "category_id": None, "status": "uncategorized"}
+    assert entry.before == _state()
 
 
 def test_user_writes_leave_no_audit_row(client, make_user, db):
@@ -253,10 +267,10 @@ def test_category_create_update_delete_are_audited(client, make_user, db):
 
     first, second, third = entries(db, writer.token.id)
     assert [r.action for r in (first, second, third)] == ["category.create", "category.update", "category.delete"]
-    assert (first.before, first.after) == (None, {"name": "Food", "color": "#ff0000", "is_income": False, "is_default": False})
+    assert (first.before, first.after) == (None, {"name": "Food", "color": "#ff0000", "icon": None, "is_income": False, "is_default": False})
     assert (second.before, second.after) == (
         first.after,
-        {"name": "Renamed", "color": "#ff0000", "is_income": True, "is_default": False},
+        {"name": "Renamed", "color": "#ff0000", "icon": None, "is_income": True, "is_default": False},
     )
     assert (third.before, third.after) == (second.after, None)
 
@@ -279,7 +293,7 @@ def test_category_delete_audits_its_transactions_and_its_rules_too(client, make_
     rows = entries(db, writer.token.id)
     assert [r.action for r in rows] == ["category.delete", "transaction.update", "transaction.update", "rule.delete", "rule.delete"]
     assert (rows[0].resource_type, rows[0].resource_id, rows[0].after) == ("category", str(food["id"]), None)
-    assert rows[0].before == {"name": "Food", "color": "#6b7280", "is_income": False, "is_default": False}
+    assert rows[0].before == {"name": "Food", "color": "#6b7280", "icon": None, "is_income": False, "is_default": False}
     unlinked = {r.resource_id: (r.before, r.after) for r in rows[1:3]}
     coffee, tea = (str(by_description[name]["id"]) for name in ("Coffee", "Tea"))
     assert set(unlinked) == {coffee, tea}
@@ -333,9 +347,61 @@ def test_preset_create_update_delete_are_audited(client, make_user, db):
 
     first, second, third = entries(db, writer.token.id)
     assert [r.action for r in (first, second, third)] == ["preset.create", "preset.update", "preset.delete"]
-    assert (first.before, first.after) == (None, {"name": "bank", "is_default": False})
-    assert (second.before, second.after) == ({"name": "bank", "is_default": False}, {"name": "sparkasse", "is_default": False})
+    profile = created.json()["profile"]  # the stored profile, as the API returns it
+    assert (first.before, first.after) == (None, {"name": "bank", "profile": profile, "is_default": False})
+    assert (second.before, second.after) == (
+        {"name": "bank", "profile": profile, "is_default": False},
+        {"name": "sparkasse", "profile": profile, "is_default": False},
+    )
     assert (third.before, third.after) == (second.after, None)
+
+
+def test_preset_update_that_changes_only_the_profile_is_recorded(client, make_user, db):
+    email, _ = make_user()
+    writer = agent(db, email)
+    created = client.post(f"{API}/presets/", headers=writer.headers, json={"name": "bank", "profile": {"delimiter": ";"}}).json()
+
+    response = client.put(f"{API}/presets/{created['id']}", headers=writer.headers, json={"profile": {"delimiter": ","}})
+
+    assert response.status_code == 200, response.text
+    created_row, updated = entries(db, writer.token.id)
+    assert updated.action == "preset.update"
+    assert updated.before != updated.after
+    assert (updated.before["profile"]["delimiter"], updated.after["profile"]["delimiter"]) == (";", ",")
+    assert updated.before["profile"] == created_row.after["profile"] == created["profile"]
+    assert updated.after["profile"] == response.json()["profile"]
+    assert set(updated.after["profile"]) == set(CSVProfile.model_fields)  # the whole stored profile, not a fragment
+
+
+def test_category_update_that_changes_only_the_icon_is_recorded(client, make_user, db):
+    email, _ = make_user()
+    writer = agent(db, email)
+    created = client.post(f"{API}/categories/", headers=writer.headers, json={"name": "Food"}).json()
+
+    response = client.patch(f"{API}/categories/{created['id']}", headers=writer.headers, json={"icon": "utensils"})
+
+    assert response.status_code == 200, response.text
+    created_row, updated = entries(db, writer.token.id)
+    assert updated.action == "category.update"
+    assert (updated.before["icon"], updated.after["icon"]) == (None, "utensils")
+    assert updated.before == created_row.after and updated.before != updated.after
+
+
+def test_transaction_rows_carry_the_hash_and_the_import_job_of_an_imported_row(client, make_user, db):
+    email, jwt = make_user()
+    writer = agent(db, email, ["read", "write:transactions"])
+    job = upload_csv(client, jwt, [["2026-01-05", "-12.50", "Coffee"]])
+    imported = list_transactions(client, jwt)[0]
+    assert imported["import_job_id"] == job["id"]
+    stored_hash = db.query(Transaction).filter(Transaction.id == imported["id"]).one().hash  # not part of the API response
+
+    response = client.patch(f"{TXNS}/{imported['id']}", headers=writer.headers, json={"description": "Tea"})
+
+    assert response.status_code == 200, response.text
+    entry = entries(db, writer.token.id)[0]
+    assert (entry.before["import_job_id"], entry.before["hash"]) == (job["id"], stored_hash)
+    assert entry.after["import_job_id"] == job["id"]
+    assert entry.after["hash"] == stored_hash  # an imported row keeps its hash whatever is edited
 
 
 # ── Imports: the start of a job ─────────────────────────────────────────────

@@ -4,7 +4,8 @@ Services commit by themselves. For an agent request the router hands them a
 session whose `commit()` only flushes (`agent_transaction`), adds the audit
 rows, and commits once; any exception rolls the whole write back. The capture
 helpers turn a row into plain data (amounts as decimal strings, dates as ISO)
-for the `before` and `after` of an entry.
+for the `before` and `after` of an entry: every field the API can set, plus
+what a restore of a deleted row needs.
 """
 from __future__ import annotations
 
@@ -34,12 +35,16 @@ def _amount(value: Decimal) -> str:
 
 
 def capture_transaction(txn: Transaction) -> dict:
+    # hash and import_job_id are not settable through the API, but a deleted
+    # imported row can only be restored so that a re-import still skips it with them.
     return {
         "date": txn.date.isoformat(),
         "amount": _amount(txn.amount),
         "description": txn.description,
         "category_id": txn.category_id,
         "status": txn.status.value,
+        "hash": txn.hash,
+        "import_job_id": txn.import_job_id,
     }
 
 
@@ -55,7 +60,13 @@ def capture_rule(rule: Rule) -> dict:
 
 
 def capture_category(category: Category) -> dict:
-    return {"name": category.name, "color": category.color, "is_income": category.is_income, "is_default": category.is_default}
+    return {
+        "name": category.name,
+        "color": category.color,
+        "icon": category.icon,
+        "is_income": category.is_income,
+        "is_default": category.is_default,
+    }
 
 
 def capture_budget(budget: Budget) -> dict:
@@ -63,7 +74,7 @@ def capture_budget(budget: Budget) -> dict:
 
 
 def capture_preset(preset: CSVPreset) -> dict:
-    return {"name": preset.name, "is_default": preset.is_default}
+    return {"name": preset.name, "profile": dict(preset.profile or {}), "is_default": preset.is_default}
 
 
 class FlushOnlySession:
