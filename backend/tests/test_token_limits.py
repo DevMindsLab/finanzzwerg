@@ -1,5 +1,6 @@
 """Limits on an agent token: stored overrides validated by limits_service, merged with the defaults in every listing."""
 import pytest
+from sqlalchemy import update
 
 from app.config import AGENT_LIMITS
 from app.main import app
@@ -127,3 +128,30 @@ def test_token_limits_model_accepts_every_key_as_null_or_its_value():
     assert TokenLimits(**every).model_dump() == every
     assert TokenLimits(**{key: None for key in every}).model_dump() == {key: None for key in every}
     assert TokenLimits().model_dump() == {key: None for key in every}
+
+
+@pytest.mark.parametrize("stored", [["corrupt"], "corrupt", 5, True], ids=["list", "string", "number", "bool"])
+def test_a_corrupt_stored_limits_column_never_breaks_the_listing(client, make_user, db, stored):
+    """Only a direct DB write puts anything but a dict or null there; the API shows it as no overrides and the defaults."""
+    _, jwt = make_user()
+    created_token = create(client, jwt, limits={"max_bulk": 5})
+    assert created_token.status_code == 201, created_token.text
+    token_id = created_token.json()["id"]
+    db.execute(update(ApiToken.__table__).where(ApiToken.id == token_id).values(limits=stored))
+    db.commit()
+
+    listed = client.get(f"{API}/tokens/", headers=auth(jwt))
+
+    assert listed.status_code == 200, listed.text
+    assert (listed.json()[0]["limits"], listed.json()[0]["effective_limits"]) == (None, AGENT_LIMITS)
+    # The lifecycle routes answer as for any token; the next edit stores a sound value again.
+    path = f"{API}/tokens/{token_id}"
+    for method, suffix, body in (("post", "pause", None), ("post", "resume", None), ("patch", "", {"name": "renamed"})):
+        response = client.request(method.upper(), f"{path}{('/' + suffix) if suffix else ''}", headers=auth(jwt), json=body)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["limits"] is None
+    reset = client.patch(path, headers=auth(jwt), json={"limits": None})
+
+    assert (reset.status_code, reset.json()["limits"]) == (200, None)
+    assert db.query(ApiToken).filter(ApiToken.id == token_id).one().limits is None

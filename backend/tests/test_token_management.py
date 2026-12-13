@@ -288,8 +288,24 @@ def test_create_writes_an_audit_entry(client, make_user, db):
         "name": "cli",
         "scopes": ["read"],
         "expires_at": datetime.fromisoformat(response.json()["expires_at"]).isoformat(),
+        "limits": None,
     }
     assert entry.request_id == "req-12345678"
+
+
+def test_create_audit_entry_names_the_limits(client, make_user, db):
+    _, jwt = make_user()
+
+    response = create(client, jwt, limits={"max_bulk": 5, "daily_writes": None})
+
+    assert response.status_code == 201, response.text
+    entry = db.query(AuditLog).one()
+    assert entry.after == {
+        "name": "cli",
+        "scopes": ["read"],
+        "expires_at": None,
+        "limits": {"max_bulk": 5, "daily_writes": None},  # the stored form, as the listing shows it
+    }
 
 
 def test_revoke_writes_an_audit_entry(client, make_user, db):

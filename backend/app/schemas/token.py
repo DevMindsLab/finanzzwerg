@@ -10,6 +10,7 @@ from pydantic import (
     StringConstraints,
     WithJsonSchema,
     computed_field,
+    field_validator,
     model_validator,
 )
 
@@ -88,6 +89,13 @@ class TokenResponse(BaseModel):
     revoked_at: datetime | None
     paused_at: datetime | None
     limits: dict | None  # the stored overrides; None or a missing key means the default
+
+    @field_validator("limits", mode="before")
+    @classmethod
+    def _stored_limits_or_none(cls, value: object) -> dict | None:
+        # Only a direct DB write puts anything but a dict or null there; the
+        # listing must not fail over it, it shows "no overrides" instead.
+        return value if isinstance(value, dict) else None
 
     @computed_field  # not stored: derived from the overrides above and the defaults, so the two can never disagree
     @property

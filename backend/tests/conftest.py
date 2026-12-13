@@ -93,6 +93,15 @@ def client():
         yield c
 
 
+@pytest.fixture(autouse=True)
+def fresh_rate_limiter():
+    """Token ids restart after every TRUNCATE, so the app's rate limiter must not carry a window over into the next test."""
+    from app.services.rate_limit_service import rate_limiter
+
+    rate_limiter.reset()
+    yield
+
+
 @pytest.fixture
 def make_user(client):
     counter = itertools.count(1)

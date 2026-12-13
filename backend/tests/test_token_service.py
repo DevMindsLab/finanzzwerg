@@ -294,3 +294,24 @@ def test_pause_and_resume_are_conditional_updates(db, user):
     db.commit()
     assert db.query(ApiToken.paused_at).filter(ApiToken.id == token.id).scalar() is None
     assert token_service.resume_if_paused(db, token.id, user.id) is False
+
+
+def test_pausing_and_resuming_leave_a_revoked_token_alone(db, user):
+    """Revoked is final: a revoked token is neither paused nor resumed, whatever state it was in when it was revoked."""
+    token, _ = token_service.create(db, user.id, "cli", ["read"], None)
+    token_service.revoke(db, token.id, user.id)
+
+    assert token_service.pause_if_active(db, token.id, user.id) is None
+    assert token_service.resume_if_paused(db, token.id, user.id) is False  # unpaused anyway
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == token.id).scalar() is None
+
+    other, _ = token_service.create(db, user.id, "other", ["read"], None)
+    assert token_service.pause_if_active(db, other.id, user.id) is not None
+    token_service.revoke(db, other.id, user.id)
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == other.id).scalar() is not None  # paused stays paused
+
+    assert token_service.resume_if_paused(db, other.id, user.id) is False
+    db.commit()
+    assert db.query(ApiToken.paused_at).filter(ApiToken.id == other.id).scalar() is not None

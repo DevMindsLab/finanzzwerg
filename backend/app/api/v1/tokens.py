@@ -81,7 +81,10 @@ def create_token(data: TokenCreate, request: Request, db: Session = DB, ctx: Aut
     token, secret = token_service.create(
         db, ctx.user.id, data.name, scopes, data.expires_in_days, limits=_checked_limits(data.limits), commit=False
     )
-    audit_service.record(db, ctx, "token.create", "token", token.id, None, _state(token), request.state.request_id)
+    audit_service.record(
+        db, ctx, "token.create", "token", token.id, None, _state(token, "name", "scopes", "expires_at", "limits"),
+        request.state.request_id,
+    )
     db.commit()
     return TokenCreatedResponse(**TokenResponse.model_validate(token).model_dump(), token=secret)
 

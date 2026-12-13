@@ -201,6 +201,29 @@ def test_revoked_token_keeps_answering_invalid_or_revoked_when_paused(client, ma
     assert refused.json()["detail"] == "Invalid or revoked token."
 
 
+def test_pausing_or_resuming_a_revoked_token_is_a_no_op(client, make_user, db):
+    """Revoked is final: neither route touches the token or audits anything, both still answer 200."""
+    _, jwt = make_user()
+    token_id, secret = create_token(client, jwt)
+    paused, _ = create_token(client, jwt, name="paused first")
+    assert pause(client, jwt, paused).status_code == 200
+    for which in (token_id, paused):
+        assert client.delete(f"{API}/tokens/{which}", headers=auth(jwt)).status_code == 204
+    audit_so_far = [entry.action for entry in db.query(AuditLog).order_by(AuditLog.id).all()]
+
+    outcomes = [(which, call(client, jwt, which)) for which in (token_id, paused) for call in (pause, resume)]
+
+    for which, response in outcomes:
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == which
+        assert response.json()["revoked_at"] is not None
+    # The one revoked while active stays unpaused; the one revoked while paused stays paused: nothing moved.
+    assert [outcome.json()["paused_at"] is None for which, outcome in outcomes if which == token_id] == [True, True]
+    assert [outcome.json()["paused_at"] is not None for which, outcome in outcomes if which == paused] == [True, True]
+    assert [entry.action for entry in db.query(AuditLog).order_by(AuditLog.id).all()] == audit_so_far
+    assert client.get(f"{API}/transactions/", headers=auth(secret)).status_code == 401
+
+
 def test_agent_token_cannot_pause_or_resume(client, make_user, db):
     email, jwt = make_user()
     token_id, _ = create_token(client, jwt)
