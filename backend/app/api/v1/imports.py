@@ -117,9 +117,9 @@ async def upload_csv(
     )
 
     # Only the file's name, for either separator: the browser may send a full path.
-    job = import_service.create_job(
-        db, os.path.basename(file.filename.replace("\\", "/")), profile, current_user.id
-    )
+    # Cut to what import_jobs.filename holds (255 characters).
+    file_name = os.path.basename(file.filename.replace("\\", "/"))[:255]
+    job = import_service.create_job(db, file_name, profile, current_user.id)
     background_tasks.add_task(_run_import, job.id, content)
     return job
 

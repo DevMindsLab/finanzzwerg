@@ -69,9 +69,11 @@ def _redacted(errors) -> list[dict]:
     """pydantic's error entries with the input of a secret field left out.
 
     An entry whose `loc` ends in a secret field loses its `input`: that is the
-    secret itself. Every other entry keeps its input as it was, except for the
-    secret keys of a body it echoes as a whole (a missing field, a body that is
-    not an object). Nothing else is touched.
+    secret itself. An entry that echoes a body which is not a JSON object (a
+    form post, broken JSON) loses its `input` as well: as one string it cannot
+    be told apart from a password. Every other entry keeps its input as it was,
+    except for the secret keys of an echoed object or list (a missing field).
+    Nothing else is touched.
     """
     redacted = []
     for error in errors:
