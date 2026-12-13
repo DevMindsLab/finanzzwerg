@@ -1,0 +1,106 @@
+"""The upload size limit holds while the request body is read, not after buffering it."""
+import pytest
+from starlette.datastructures import UploadFile
+
+from app.config import settings
+from helpers import API, auth
+
+MB = 1024 * 1024
+
+
+@pytest.fixture(autouse=True)
+def one_megabyte_limit(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 1)
+
+
+@pytest.fixture
+def file_reads(monkeypatch):
+    """Log every UploadFile.read call as (requested size, bytes returned).
+
+    The limit is about memory, so the observable behaviour is how much of the
+    file the endpoint pulls and in which portions; the log is that boundary.
+    """
+    calls: list[tuple[int, int]] = []
+    original = UploadFile.read
+
+    async def read(self, size=-1):
+        chunk = await original(self, size)
+        calls.append((size, len(chunk)))
+        return chunk
+
+    monkeypatch.setattr(UploadFile, "read", read)
+    return calls
+
+
+def _csv_of_size(size: int) -> bytes:
+    """CSV of exactly `size` bytes; the last row's description absorbs the remainder."""
+    header = b"date,amount,description\r\n"
+    row = b"2026-01-01,10.00," + b"x" * 493 + b"\r\n"
+    rows, extra = divmod(size - len(header), len(row))
+    content = header + row * rows
+    if extra:
+        content = content[:-2] + b"x" * extra + b"\r\n"
+    assert len(content) == size
+    return content
+
+
+def _upload(client, token, content, headers=None):
+    return client.post(
+        f"{API}/imports/upload",
+        headers={**auth(token), **(headers or {})},
+        files={"file": ("export.csv", content, "text/csv")},
+    )
+
+
+def test_oversized_upload_is_413(client, make_user):
+    _, token = make_user()
+
+    response = _upload(client, token, _csv_of_size(3 * MB // 2))
+
+    assert response.status_code == 413
+    assert response.json()["detail"] == "File exceeds the 1 MB limit."
+    assert client.get(f"{API}/imports/", headers=auth(token)).json() == []
+
+
+def test_oversized_upload_with_understated_content_length_is_413_after_the_limit(client, make_user, file_reads):
+    _, token = make_user()
+    content = _csv_of_size(4 * MB)
+
+    # The declared length lies, so only the chunked read can catch the file.
+    response = _upload(client, token, content, headers={"Content-Length": "1"})
+
+    assert response.status_code == 413
+    assert response.json()["detail"] == "File exceeds the 1 MB limit."
+    assert client.get(f"{API}/imports/", headers=auth(token)).json() == []
+    # Never one unbounded read, never past the limit plus one chunk.
+    assert all(0 < size <= MB for size, _ in file_reads)
+    assert sum(returned for _, returned in file_reads) <= MB + max(size for size, _ in file_reads)
+    assert sum(returned for _, returned in file_reads) < len(content)
+
+
+def test_upload_at_the_limit_is_accepted(client, make_user):
+    _, token = make_user()
+    # The multipart envelope counts towards Content-Length, so the largest file that
+    # gets past the header check is the limit minus the envelope.
+    probe = client.build_request(
+        "POST", f"{API}/imports/upload", headers=auth(token), files={"file": ("export.csv", b"", "text/csv")}
+    )
+    content = _csv_of_size(MB - int(probe.headers["content-length"]))
+
+    response = _upload(client, token, content)
+
+    assert response.status_code == 202
+    jobs = client.get(f"{API}/imports/", headers=auth(token)).json()
+    assert len(jobs) == 1
+    assert jobs[0]["total_rows"] == content.count(b"\r\n") - 1
+
+
+def test_declared_content_length_over_limit_is_413_without_reading(client, make_user, file_reads):
+    _, token = make_user()
+
+    response = _upload(client, token, _csv_of_size(1024), headers={"Content-Length": str(50 * MB)})
+
+    assert response.status_code == 413
+    assert response.json()["detail"] == "File exceeds the 1 MB limit."
+    assert file_reads == []
+    assert client.get(f"{API}/imports/", headers=auth(token)).json() == []
