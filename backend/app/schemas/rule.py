@@ -1,14 +1,25 @@
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+import regex
+from pydantic import BaseModel, Field, model_validator
 
 from app.models.rule import MatchType
 from app.schemas.category import CategoryResponse
 
 
+def validate_regex_pattern(pattern: str, match_type: MatchType) -> None:
+    """Raise ValueError when a regex rule's pattern does not compile."""
+    if MatchType(match_type) is not MatchType.REGEX:
+        return
+    try:
+        regex.compile(pattern)
+    except regex.error as exc:
+        raise ValueError(f"pattern is not a valid regular expression: {exc}") from exc
+
+
 class RuleBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
-    pattern: str = Field(..., min_length=1, max_length=500)
+    pattern: str = Field(..., min_length=1, max_length=200)
     match_type: MatchType = MatchType.SUBSTRING
     category_id: int
     is_active: bool = True
@@ -16,16 +27,27 @@ class RuleBase(BaseModel):
 
 
 class RuleCreate(RuleBase):
-    pass
+    @model_validator(mode="after")
+    def _regex_pattern_must_compile(self) -> "RuleCreate":
+        validate_regex_pattern(self.pattern, self.match_type)
+        return self
 
 
 class RuleUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
-    pattern: str | None = Field(default=None, min_length=1, max_length=500)
+    pattern: str | None = Field(default=None, min_length=1, max_length=200)
     match_type: MatchType | None = None
     category_id: int | None = None
     is_active: bool | None = None
     priority: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _regex_pattern_must_compile(self) -> "RuleUpdate":
+        # Updates carrying only one of the two fields are checked by the rule
+        # service against the values stored on the rule.
+        if self.pattern is not None and self.match_type is not None:
+            validate_regex_pattern(self.pattern, self.match_type)
+        return self
 
 
 class RuleResponse(RuleBase):

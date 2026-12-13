@@ -1,0 +1,191 @@
+"""Rule engine hardening: pattern validation on write and bounded regex matching."""
+import logging
+import time
+
+import pytest
+
+from app.database import SessionLocal
+from app.models.rule import MatchType, Rule
+from app.models.user import User
+from app.services import rule_service as service_module
+from helpers import API, auth, create_category, list_transactions, upload_csv
+
+
+def _create_rule(client, token: str, category_id: int, **fields) -> dict:
+    payload = {"name": "rule", "pattern": "coffee", "category_id": category_id, **fields}
+    r = client.post(f"{API}/rules/", headers=auth(token), json=payload)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_pattern_longer_than_200_is_rejected(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    rule_id = _create_rule(client, token, category_id, pattern="x" * 200)["id"]
+
+    too_long = client.post(
+        f"{API}/rules/", headers=auth(token),
+        json={"name": "too long", "pattern": "x" * 201, "category_id": category_id},
+    )
+    too_long_update = client.patch(f"{API}/rules/{rule_id}", headers=auth(token), json={"pattern": "x" * 201})
+
+    assert too_long.status_code == 422
+    assert too_long_update.status_code == 422
+    assert client.get(f"{API}/rules/{rule_id}", headers=auth(token)).json()["pattern"] == "x" * 200
+
+
+def test_invalid_regex_is_rejected_with_422(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+
+    response = client.post(
+        f"{API}/rules/",
+        headers=auth(token),
+        json={"name": "broken", "pattern": "(", "match_type": "regex", "category_id": category_id},
+    )
+
+    assert response.status_code == 422
+    assert "regular expression" in response.json()["detail"][0]["msg"]
+    assert client.get(f"{API}/rules/", headers=auth(token)).json() == []
+
+
+def test_invalid_regex_on_update_is_rejected_and_rule_unchanged(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    rule_id = _create_rule(client, token, category_id, pattern=r"^coffee \d+$", match_type="regex")["id"]
+
+    response = client.patch(
+        f"{API}/rules/{rule_id}", headers=auth(token), json={"pattern": "(", "match_type": "regex"}
+    )
+
+    assert response.status_code == 422
+    assert "regular expression" in response.json()["detail"][0]["msg"]
+    stored = client.get(f"{API}/rules/{rule_id}", headers=auth(token)).json()
+    assert (stored["pattern"], stored["match_type"]) == (r"^coffee \d+$", "regex")
+
+
+def test_update_changing_only_match_type_to_regex_validates_stored_pattern(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    rule_id = _create_rule(client, token, category_id, pattern="(")["id"]  # fine as a substring
+
+    response = client.patch(f"{API}/rules/{rule_id}", headers=auth(token), json={"match_type": "regex"})
+
+    assert response.status_code == 422
+    stored = client.get(f"{API}/rules/{rule_id}", headers=auth(token)).json()
+    assert (stored["pattern"], stored["match_type"]) == ("(", "substring")
+
+
+def test_update_changing_only_pattern_validates_against_stored_match_type(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    rule_id = _create_rule(client, token, category_id, pattern=r"^coffee \d+$", match_type="regex")["id"]
+
+    response = client.patch(f"{API}/rules/{rule_id}", headers=auth(token), json={"pattern": "("})
+
+    assert response.status_code == 422
+    stored = client.get(f"{API}/rules/{rule_id}", headers=auth(token)).json()
+    assert (stored["pattern"], stored["match_type"]) == (r"^coffee \d+$", "regex")
+
+
+def test_valid_regex_still_categorizes(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    upload_csv(client, token, [["2026-11-03", "-9.99", "NETFLIX monthly"], ["2026-11-04", "-4.50", "Bakery"]])
+    _create_rule(client, token, category_id, pattern=r"^netflix\b", match_type="regex")
+
+    by_description = {t["description"]: t for t in list_transactions(client, token)}
+    netflix = by_description["NETFLIX monthly"]
+    assert (netflix["category_id"], netflix["status"]) == (category_id, "categorized")
+    assert by_description["Bakery"]["status"] == "uncategorized"
+
+
+def test_catastrophic_regex_times_out_instead_of_hanging(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    upload_csv(client, token, [["2026-11-03", "-9.99", "a" * 60]])
+    _create_rule(client, token, category_id, pattern=r"(a+)+!$", match_type="regex")
+
+    started = time.monotonic()
+    response = client.post(f"{API}/rules/apply", headers=auth(token))
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert response.json() == {"categorized": 0}
+    assert elapsed < 1.0
+    assert list_transactions(client, token)[0]["status"] == "uncategorized"
+
+
+def _insert_legacy_regex_rule(email: str, category_id: int, pattern: str) -> None:
+    """A stored regex rule that predates the validation on write."""
+    with SessionLocal() as db:
+        user_id = db.query(User.id).filter(User.email == email).scalar()
+        db.add(
+            Rule(
+                name="legacy", pattern=pattern, match_type=MatchType.REGEX,
+                category_id=category_id, user_id=user_id, is_active=True, priority=0,
+            )
+        )
+        db.commit()
+
+
+def _warnings(caplog) -> list:
+    return [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.fixture
+def engine_logger(monkeypatch) -> logging.Logger:
+    """The harness runs Alembic's fileConfig after importing the app, which disables the app loggers."""
+    logger = logging.getLogger("app.services.rule_service")
+    monkeypatch.setattr(logger, "disabled", False)
+    return logger
+
+
+def test_regex_timeout_is_logged_once_per_rule(client, make_user, caplog, engine_logger):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    upload_csv(client, token, [[f"2026-11-0{day}", "-9.99", "a" * 40 + "b"] for day in (1, 2, 3)])
+    _create_rule(client, token, category_id, pattern=r"(a|aa)+$", match_type="regex")
+    caplog.clear()
+
+    with caplog.at_level(logging.WARNING, logger=engine_logger.name):
+        response = client.post(f"{API}/rules/apply", headers=auth(token))
+
+    assert response.json() == {"categorized": 0}
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "(a|aa)+$" in warnings[0].getMessage()
+
+
+def test_legacy_invalid_regex_rule_is_skipped_and_logged_once(client, make_user, caplog, engine_logger):
+    email, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    upload_csv(client, token, [["2026-11-03", "-9.99", "coffee"], ["2026-11-04", "-9.99", "tea"], ["2026-11-05", "-9.99", "cake"]])
+    _insert_legacy_regex_rule(email, category_id, "(")
+    caplog.clear()
+
+    with caplog.at_level(logging.WARNING, logger=engine_logger.name):
+        response = client.post(f"{API}/rules/apply", headers=auth(token))
+
+    assert response.status_code == 200
+    assert response.json() == {"categorized": 0}
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert client.get(f"{API}/rules/", headers=auth(token)).json()[0]["pattern"] == "("
+
+
+def test_regex_is_compiled_once_per_apply_run(client, make_user, monkeypatch):
+    _, token = make_user()
+    category_id = create_category(client, token, "Streaming")["id"]
+    upload_csv(client, token, [["2026-11-03", "-9.99", "coffee"], ["2026-11-04", "-9.99", "tea"], ["2026-11-05", "-9.99", "cake"]])
+    _create_rule(client, token, category_id, pattern=r"cof+", match_type="regex")
+    compiled = []
+    real_compile = service_module.regex.compile
+    monkeypatch.setattr(
+        service_module.regex, "compile",
+        lambda *args, **kwargs: (compiled.append(args[0]), real_compile(*args, **kwargs))[1],
+    )
+
+    client.post(f"{API}/rules/apply", headers=auth(token))
+
+    assert compiled == ["cof+"]

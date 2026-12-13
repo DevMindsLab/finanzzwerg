@@ -41,7 +41,10 @@ def update_rule(rule_id: int, data: RuleUpdate, db: Session = DB, current_user: 
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="category_id cannot be null.")
     if data.category_id is not None:
         require_owned_category(db, data.category_id, current_user.id)
-    rule = rule_service.update(db, rule_id, data, current_user.id)
+    try:
+        rule = rule_service.update(db, rule_id, data, current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
     if not rule:
         raise HTTPException(status_code=404, detail="Rule not found.")
     rule_service.reapply_all_rules(db, current_user.id)
