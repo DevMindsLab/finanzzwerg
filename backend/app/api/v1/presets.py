@@ -85,7 +85,10 @@ def update_preset(
         check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
         before = capture_preset(preset)
         updated = preset_service.update(session, preset, data)
-        audit_rows(session, ctx, request, "preset.update", "preset", [(preset_id, before, capture_preset(updated))])
+        after = capture_preset(updated)
+        # Nothing changed, so there is nothing to record.
+        if after != before:
+            audit_rows(session, ctx, request, "preset.update", "preset", [(preset_id, before, after)])
     return updated
 
 

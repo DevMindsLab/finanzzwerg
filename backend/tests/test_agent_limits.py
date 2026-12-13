@@ -141,7 +141,7 @@ def test_budget_change_is_refused_over_the_limit_and_allowed_within(client, make
 
     assert client.put(f"{API}/budgets/{budget['id']}", headers=writer.headers, json={"amount": "1150.00"}).status_code == 200
     assert client.put(f"{API}/budgets/{budget['id']}", headers=writer.headers, json={"amount": "1150.00"}).status_code == 200  # unchanged: always allowed
-    assert actions(db, writer.token.id) == ["budget.update", "budget.update"]
+    assert actions(db, writer.token.id) == ["budget.update"]  # ... and recorded only the first time: an update that changes nothing writes no row
 
 
 def test_a_new_budget_is_held_to_the_absolute_limit_only(client, make_user, db):

@@ -125,7 +125,10 @@ def update_category(
                 check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
                 before = capture_category(cat)
                 cat = category_service.update(session, category_id, data, ctx.user.id)
-                audit_rows(session, ctx, request, "category.update", "category", [(category_id, before, capture_category(cat))])
+                after = capture_category(cat)
+                # Nothing changed, so there is nothing to record.
+                if after != before:
+                    audit_rows(session, ctx, request, "category.update", "category", [(category_id, before, after)])
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found.")
     return cat

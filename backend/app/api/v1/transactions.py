@@ -286,7 +286,10 @@ def update_transaction(
                 check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
                 before = capture_transaction(txn)
                 txn = transaction_service.update(session, txn_id, data, ctx.user.id)
-                audit_rows(session, ctx, request, "transaction.update", "transaction", [(txn_id, before, capture_transaction(txn))])
+                after = capture_transaction(txn)
+                # Nothing changed, so there is nothing to record (as with a categorize).
+                if after != before:
+                    audit_rows(session, ctx, request, "transaction.update", "transaction", [(txn_id, before, after)])
     if not txn:
         raise HTTPException(status_code=404, detail="Transaction not found.")
     return txn

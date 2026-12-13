@@ -92,7 +92,10 @@ def update_budget(
             check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
             before = capture_budget(budget)
             updated = budget_service.update(session, budget, data)
-            audit_rows(session, ctx, request, "budget.update", "budget", [(budget_id, before, capture_budget(updated))])
+            after = capture_budget(updated)
+            # Nothing changed (an unchanged amount is always allowed), so there is nothing to record.
+            if after != before:
+                audit_rows(session, ctx, request, "budget.update", "budget", [(budget_id, before, after)])
     spent = budget_service._spending(db, updated.category_id, today.year, today.month, ctx.user.id)
     return budget_service._to_response(updated, spent)
 

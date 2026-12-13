@@ -109,10 +109,13 @@ def update_rule(
             rule = rule_service.update(session, rule_id, data, ctx.user.id)
         except ValueError as exc:
             raise _unusable_pattern(exc)
+        after = capture_rule(rule)
+        # An unchanged rule has no row of its own; what its re-apply changes still does.
+        rule_rows = [(rule_id, before, after)] if after != before else []
         applied = RuleApplyAudit()
         _apply_rules(session, ctx.user.id, apply_mode, before_change=applied)
-        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1 + len(applied.changes))
-        audit_rows(session, ctx, request, "rule.update", "rule", [(rule_id, before, capture_rule(rule))])
+        check_daily_writes(session, ctx.token_id, agent_token(session, ctx), len(rule_rows) + len(applied.changes))
+        audit_rows(session, ctx, request, "rule.update", "rule", rule_rows)
         audit_rows(session, ctx, request, "transaction.categorize", "transaction", applied.rows())
     return rule
 
