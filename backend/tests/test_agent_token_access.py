@@ -136,9 +136,15 @@ def test_agent_token_cannot_reach_tokens(client, make_user, db):
     email, _ = make_user()
     secret = agent_token(db, email, EVERY_SCOPE)
 
-    response = client.get(f"{API}/tokens", headers=auth(secret))
+    # Without the trailing slash no route matches, so Starlette answers the
+    # redirect itself before any guard runs; the guard sits on the target.
+    redirect = client.get(f"{API}/tokens", headers=auth(secret), follow_redirects=False)
+    assert redirect.status_code == 307
+    assert redirect.headers["location"] == f"http://testserver{API}/tokens/"
 
-    assert response.status_code == 403  # not 404: the guard answers before the route would
+    response = client.get(f"{API}/tokens/", headers=auth(secret))
+
+    assert response.status_code == 403
     assert response.json()["detail"] == "Not allowed with an agent token."
 
 def test_guard_judges_the_routed_path_not_the_root_path(client, make_user, db):
@@ -305,7 +311,7 @@ def test_every_protected_route_has_the_guard():
     """Every operation outside PUBLIC resolves get_auth_context and scope_guard somewhere in its dependencies.
 
     Walks the effective route table, so a router included without the guard or a
-    protected route that loses it shows up here, reserved-prefix fallbacks included.
+    protected route that loses it shows up here.
     """
     public = PUBLIC | {("HEAD", path) for method, path in PUBLIC if method == "GET"}
     operations = _operations()
