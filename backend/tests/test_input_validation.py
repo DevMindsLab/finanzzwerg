@@ -1,5 +1,5 @@
 """Input validation on profile updates and bulk categorize."""
-from helpers import API, auth
+from helpers import API, auth, create_category
 
 
 def test_patch_me_rejects_invalid_email(client, make_user):
@@ -29,3 +29,30 @@ def test_patch_me_accepts_valid_email(client, make_user):
 
     assert response.status_code == 200
     assert response.json()["email"] == "new-address@example.org"
+
+
+def test_bulk_categorize_rejects_more_than_1000_ids(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Own")["id"]
+
+    response = client.post(
+        f"{API}/transactions/bulk-categorize",
+        headers=auth(token),
+        json={"transaction_ids": list(range(1, 1002)), "category_id": category_id},
+    )
+
+    assert response.status_code == 422
+
+
+def test_bulk_categorize_accepts_1000_ids(client, make_user):
+    _, token = make_user()
+    category_id = create_category(client, token, "Own")["id"]
+
+    response = client.post(
+        f"{API}/transactions/bulk-categorize",
+        headers=auth(token),
+        json={"transaction_ids": list(range(1, 1001)), "category_id": category_id},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"updated": 0}
