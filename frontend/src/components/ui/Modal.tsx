@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { FOCUSABLE, findOpener, focusTracker } from "@/lib/dialogFocus";
 
 interface ModalProps {
   isOpen: boolean;
@@ -10,6 +11,12 @@ interface ModalProps {
   children: React.ReactNode;
   size?: "sm" | "md" | "lg";
   footer?: React.ReactNode;
+  /**
+   * Where the focus goes after closing, instead of to the opener. For a dialog whose action
+   * removes its opener (a revoke, an undo): name an element that stays, such as a heading
+   * with tabIndex -1 or a button of the page.
+   */
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
 }
 
 const sizeClasses = {
@@ -18,39 +25,25 @@ const sizeClasses = {
   lg: "max-w-2xl",
 };
 
-/** The controls a Tab reaches inside the dialog, in document order. */
-const FOCUSABLE = [
-  "a[href]",
-  "button:not([disabled])",
-  'input:not([disabled]):not([type="hidden"])',
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  '[tabindex]:not([tabindex="-1"])',
-].join(",");
+/** What the focus was on before the dialog opened, from the events of the document. */
+const tracker = focusTracker();
 
-/**
- * The element that had the focus last outside every dialog. Tracked from the focusin
- * events of the document because a control with autoFocus inside a dialog already has
- * the focus by the time the dialog's effects run, and a dialog that mounts already
- * open has no history of its own.
- */
-let lastFocusedOutside: HTMLElement | null = null;
-if (typeof document !== "undefined") {
-  document.addEventListener("focusin", (event) => {
-    const target = event.target;
-    if (target instanceof HTMLElement && !target.closest('[role="dialog"]')) lastFocusedOutside = target;
-  });
-}
+/** The open dialogs, outermost first: Escape closes only the top one. */
+const openDialogs: HTMLElement[] = [];
 
-export default function Modal({ isOpen, onClose, title, children, size = "md", footer }: ModalProps) {
+export default function Modal({ isOpen, onClose, title, children, size = "md", footer, returnFocusRef }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   // The element that had the focus when the dialog opened; it gets it back on close.
   const openerRef = useRef<HTMLElement | null>(null);
+  // The latest returnFocusRef for the cleanup, which runs with the props of the render that opened the dialog.
+  const returnFocus = useRef(returnFocusRef);
+  returnFocus.current = returnFocusRef;
 
   // Close on Escape
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && isOpen) onClose();
+      // Only the dialog on top: one opened from inside another must not close both.
+      if (e.key === "Escape" && isOpen && openDialogs[openDialogs.length - 1] === dialogRef.current) onClose();
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
@@ -60,24 +53,42 @@ export default function Modal({ isOpen, onClose, title, children, size = "md", f
   // Not a focus trap: Tab still walks the page behind the dialog.
   useEffect(() => {
     if (!isOpen) return;
-    openerRef.current = lastFocusedOutside;
     const dialog = dialogRef.current;
-    if (dialog && !dialog.contains(document.activeElement)) {
-      // A control with autoFocus already has the focus. Otherwise the first control a Tab
-      // would reach, else the dialog itself, which a screen reader announces by its title.
-      const first = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE)).find(
-        (element) => element.getClientRects().length > 0,
-      );
-      (first ?? dialog).focus();
+    if (dialog) {
+      // The element that was focused when this dialog opened: inside the dialog below for a nested
+      // one, the page's control otherwise. Also for a mouse click, which does not move the focus in
+      // Safari and Firefox on macOS.
+      openerRef.current = findOpener({
+        activeElement: document.activeElement,
+        click: tracker.click,
+        focus: tracker.focus,
+        inside: (element) => dialog.contains(element),
+      });
+      openDialogs.push(dialog);
+      if (!dialog.contains(document.activeElement)) {
+        // A control with autoFocus already has the focus. Otherwise the first control a Tab
+        // would reach, else the dialog itself, which a screen reader announces by its title.
+        const first = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE)).find(
+          (element) => element.getClientRects().length > 0,
+        );
+        (first ?? dialog).focus();
+      }
     }
     return () => {
+      if (dialog) {
+        const index = openDialogs.indexOf(dialog);
+        if (index !== -1) openDialogs.splice(index, 1);
+      }
       const opener = openerRef.current;
       openerRef.current = null;
       // Only a real close takes the dialog out of the document. React's development-only
       // double run of the effects leaves it in place and must not pull the focus out of it.
-      if (dialogRef.current === null && opener?.isConnected) opener.focus({ preventScroll: true });
+      if (dialogRef.current !== null) return;
+      // The named target wins when it still exists; otherwise the opener, when it still exists.
+      const target = [returnFocus.current?.current, opener].find((element) => element?.isConnected);
+      target?.focus({ preventScroll: true });
     };
-  }, [isOpen]);
+  }, [isOpen, tracker]);
 
   // Prevent body scroll
   useEffect(() => {
