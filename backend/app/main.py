@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.body_limit import BodySizeLimitMiddleware
 from app.api.errors import RequestIdMiddleware, validation_error_response
 from app.api.scopes import scope_guard
-from app.api.v1 import analytics, auth, budgets, categories, dashboard, imports, presets, rules, transactions
+from app.api.v1 import analytics, audit, auth, budgets, categories, dashboard, imports, presets, rules, transactions
 from app.config import settings
 
 logging.basicConfig(
@@ -70,6 +70,7 @@ app.include_router(presets.router,      prefix=f"{PREFIX}/presets",      tags=["
 app.include_router(budgets.router,      prefix=f"{PREFIX}/budgets",      tags=["budgets"],      dependencies=GUARD)
 app.include_router(dashboard.router,    prefix=f"{PREFIX}/dashboard",    tags=["dashboard"],    dependencies=GUARD)
 app.include_router(analytics.router,    prefix=f"{PREFIX}/analytics",    tags=["analytics"],    dependencies=GUARD)
+app.include_router(audit.router,        prefix=f"{PREFIX}/audit",        tags=["audit"],        dependencies=GUARD)
 
 
 # ── Reserved prefixes ────────────────────────────────────────────────────────

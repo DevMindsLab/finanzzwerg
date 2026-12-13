@@ -1,0 +1,18 @@
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.orm import Session
+
+from app.api.deps import DB, AuthContext, get_auth_context
+from app.schemas.audit import AuditEntryResponse
+from app.services.audit_service import audit_service
+
+router = APIRouter()
+
+
+@router.get("/", response_model=list[AuditEntryResponse])
+def list_audit_entries(
+    limit: int = Query(default=100, ge=1, le=500),
+    before_id: int | None = Query(default=None, description="Only entries older than this entry id."),
+    db: Session = DB,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    return audit_service.list(db, ctx.user.id, limit=limit, before_id=before_id)
