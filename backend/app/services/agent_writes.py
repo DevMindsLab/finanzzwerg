@@ -47,8 +47,8 @@ def _amount(value: Decimal) -> str:
 
 
 def capture_transaction(txn: Transaction) -> dict:
-    # hash and import_job_id are not settable through the API, but a deleted
-    # imported row can only be restored so that a re-import still skips it with them.
+    # hash, import_job_id and raw_data are not settable through the API, but a deleted imported row can only be
+    # restored whole with them: the first two so that a re-import still skips it, the last so that it keeps its raw line.
     return {
         "date": txn.date.isoformat(),
         "amount": _amount(txn.amount),
@@ -57,6 +57,7 @@ def capture_transaction(txn: Transaction) -> dict:
         "status": txn.status.value,
         "hash": txn.hash,
         "import_job_id": txn.import_job_id,
+        "raw_data": None if txn.raw_data is None else dict(txn.raw_data),
     }
 
 

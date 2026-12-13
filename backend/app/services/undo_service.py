@@ -12,8 +12,10 @@ The inverse of one row:
   `before` is written back;
 - a create row (no before): the row must exist and equal `after`; it is deleted. A created
   category must have lost every reference (transaction, rule, budget) again;
-- a delete row (no after): no row with that id may exist, the unique constraints must hold;
-  the row is inserted again with its old primary key and the user_id of the before-state.
+- a delete row (no after): no row with that id may exist, the unique constraints must hold (for a
+  transaction: no row of the user with its hash, since a line the user has again would come back
+  as a visible duplicate), the parents must exist; the row is inserted again with its old primary
+  key and the user_id of the before-state.
 
 Inside a unit the order respects the foreign keys: created rows first (deleted, newest
 first), then the deleted rows parents first (the category before its rules, its budget and
@@ -21,10 +23,13 @@ the links of its transactions), then the update rows; among rows of the same kin
 first.
 
 One transaction: the token row is locked first (the lock an agent write takes first of all,
-so a write of that token waits and reads the restored rows afterwards), then the data rows
-the undo compares (FOR UPDATE, so a user editing the same row at that moment is judged after
-the wait). Every check runs before the first write; a conflict raises, the transaction rolls
-back and nothing changes.
+so a write of that token waits and reads the restored rows afterwards), then the data rows the
+undo compares: per table in one statement, ascending by id, before the first write and whatever
+the order of the units (the order of a bulk write, which updates ascending ids, and the table
+order of an account deletion, so none of the three takes a row the other holds while waiting for
+one the other wants). A user editing the same row at that moment waits for that lock, and the
+row is judged after the wait. Every check runs before the first write; a conflict raises, the
+transaction rolls back and nothing changes.
 
 An undone unit gets one `audit.undo` row (actor user, resource_id the unit's oldest row,
 after.undone_entry_ids the unit's rows ascending) and, on every row of the unit, `undone_at`
@@ -77,6 +82,9 @@ UNDOABLE_ACTIONS = frozenset(
     }
 )
 MODEL_BY_TYPE = {"transaction": Transaction, "rule": Rule, "category": Category, "budget": Budget, "preset": CSVPreset}
+# The data rows are locked table by table in this order, that of an account deletion (auth_service.delete_account:
+# dependents before the categories), the other writer that takes rows of several tables in one transaction.
+LOCK_ORDER = (Transaction, Rule, Budget, CSVPreset, Category)
 # Deleted parents before deleted children: a rule, a budget and a transaction link all need their category back
 # first. Kinds without such a constraint share the last rank.
 DELETE_ORDER = {"category": 0, "rule": 1, "budget": 2}
@@ -198,12 +206,32 @@ def ordered_rows(unit: Unit) -> list[AuditLog]:
 # ── Reading and judging rows ──────────────────────────────────────────────────
 
 
-def _load(db: Session, model, row_id: int, user_id: int, *, lock: bool):
-    """The user's row by id, locked until the transaction ends when `lock`; the state the undo judges."""
-    statement = select(model).where(model.id == row_id, model.user_id == user_id)
-    if lock:
-        statement = statement.with_for_update()
-    return db.execute(statement).scalar_one_or_none()
+def lock_rows(db: Session, user_id: int, units: list[Unit]) -> None:
+    """Every data row the units compare (their update and create rows: those that must exist), locked before the first
+    write: per table one statement, ascending by id, whatever the order of the units and of their rows. A bulk write of
+    another token updates ascending ids too, and the tables go in the order of an account deletion, so an undo and
+    either of them never hold a row the other waits for while waiting for one the other holds. The rows are read as
+    they are committed now: the checks that follow judge exactly what was locked. A deleted row to be inserted again
+    is not there to lock; its checks are reads."""
+    ids: dict[type, set[int]] = {}
+    for unit in units:
+        for entry in unit.rows:
+            if entry.after is not None:
+                ids.setdefault(MODEL_BY_TYPE[entry.resource_type], set()).add(_row_id(entry))
+    for model in LOCK_ORDER:
+        if ids.get(model):
+            db.execute(
+                select(model)
+                .where(model.id.in_(sorted(ids[model])), model.user_id == user_id)
+                .order_by(model.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+
+
+def _load(db: Session, model, row_id: int, user_id: int):
+    """The user's row by id, locked since `lock_rows` and read as it was locked: the state the undo judges."""
+    return db.execute(select(model).where(model.id == row_id, model.user_id == user_id)).scalar_one_or_none()
 
 
 def _exists(db: Session, model, row_id: int, restoring: frozenset = frozenset()) -> bool:
@@ -224,13 +252,17 @@ def _capture(model, obj) -> dict:
 
 
 def _taken(db: Session, model, user_id: int, state: dict) -> str | None:
-    """Why the unique constraint of a restored row would not hold, or None."""
+    """Why the unique constraint of a restored row would not hold, or None. For a transaction the hash is that constraint
+    in practice: the import skips a line whose hash the user has, so a restored row whose hash the user has again would be
+    a duplicate that no import ever resolves."""
     if model is Category and _exists_by(db, Category, user_id, Category.name == state["name"]):
         return "a category of that name exists"
     if model is Budget and _exists_by(db, Budget, user_id, Budget.category_id == state["category_id"]):
         return "a budget for that category exists"
     if model is CSVPreset and _exists_by(db, CSVPreset, user_id, CSVPreset.name == state["name"]):
         return "a preset of that name exists"
+    if model is Transaction and state.get("hash") is not None and _exists_by(db, Transaction, user_id, Transaction.hash == state["hash"]):
+        return "a transaction with that hash exists"
     return None
 
 
@@ -265,7 +297,8 @@ def _row_id(entry: AuditLog) -> int:
 
 
 def _check_row(db: Session, user_id: int, entry: AuditLog, restoring: frozenset):
-    """Lock and judge the row of one entry; returns the loaded row for the write phase (None for a delete row)."""
+    """Judge the row of one entry, locked before by `lock_rows`; returns the loaded row for the write phase (None for a
+    delete row)."""
     model = MODEL_BY_TYPE[entry.resource_type]
     row_id = _row_id(entry)
     before, after = entry.before, entry.after
@@ -280,7 +313,7 @@ def _check_row(db: Session, user_id: int, entry: AuditLog, restoring: frozenset)
         _check_parents(db, entry, model, state, restoring)
         return None
     state = _state(entry, "after")
-    obj = _load(db, model, row_id, user_id, lock=True)
+    obj = _load(db, model, row_id, user_id)
     if obj is None:
         raise UndoConflict(entry.id, "the row is gone")
     if _capture(model, obj) != state:
@@ -301,8 +334,8 @@ def _category_referenced(db: Session, category_id: int) -> bool:
 
 
 def check_unit(db: Session, user_id: int, unit: Unit) -> list:
-    """Every check of the unit, before its first write: lock and judge each row the unit touches.
-    Returns `(entry, loaded row)` pairs in execution order for the write phase."""
+    """Every check of the unit, before its first write (the rows were locked before by `lock_rows`): judge each row the
+    unit touches. Returns `(entry, loaded row)` pairs in execution order for the write phase."""
     restoring = frozenset(
         (MODEL_BY_TYPE[entry.resource_type], _row_id(entry)) for entry in unit.rows if entry.after is None and entry.before is not None
     )
@@ -344,30 +377,41 @@ def _write(db: Session, user_id: int, entry: AuditLog, obj) -> None:
 
 
 def apply_unit(db: Session, ctx: AuthContext, unit: Unit, request_id: str) -> AuditLog:
-    """Write the inverse of every judged row of the unit, then the unit's audit.undo row and its markers."""
-    for entry, obj in check_unit(db, ctx.user.id, unit):
-        _write(db, ctx.user.id, entry, obj)
-    marked_at = datetime.now(timezone.utc)
-    undo_entry = AuditLog(
-        user_id=ctx.user.id,
-        actor="user",
-        api_token_id=None,
-        action=UNDO_ACTION,
-        resource_type="audit",
-        resource_id=str(unit.oldest.id),
-        before=None,
-        after={"undone_entry_ids": [row.id for row in unit.rows]},
-        request_id=request_id,
-    )
-    db.add(undo_entry)
-    db.flush()
-    db.execute(
-        update(AuditLog)
-        .where(AuditLog.id.in_([row.id for row in unit.rows]))
-        .values(undone_at=marked_at, undone_by_entry_id=undo_entry.id)
-    )
-    db.flush()
-    return undo_entry
+    """Write the inverse of every judged row of the unit, then the unit's audit.undo row and its markers.
+
+    Every check ran before the first write, so an IntegrityError at a write is a row that changed between its check and
+    its write (a unique key taken meanwhile, a parent removed): a conflict naming the entry whose write failed, in the
+    shape of the checks' conflicts; the route rolls back, nothing of the unit remains. The unit's own audit row cannot
+    violate a constraint unless the user vanished under the running undo; that one names the unit's oldest entry."""
+    try:
+        for entry, obj in check_unit(db, ctx.user.id, unit):
+            try:
+                _write(db, ctx.user.id, entry, obj)
+            except IntegrityError as exc:
+                raise UndoConflict(entry.id, ROW_CHANGED) from exc
+        marked_at = datetime.now(timezone.utc)
+        undo_entry = AuditLog(
+            user_id=ctx.user.id,
+            actor="user",
+            api_token_id=None,
+            action=UNDO_ACTION,
+            resource_type="audit",
+            resource_id=str(unit.oldest.id),
+            before=None,
+            after={"undone_entry_ids": [row.id for row in unit.rows]},
+            request_id=request_id,
+        )
+        db.add(undo_entry)
+        db.flush()
+        db.execute(
+            update(AuditLog)
+            .where(AuditLog.id.in_([row.id for row in unit.rows]))
+            .values(undone_at=marked_at, undone_by_entry_id=undo_entry.id)
+        )
+        db.flush()
+        return undo_entry
+    except IntegrityError as exc:
+        raise UndoConflict(unit.oldest.id, ROW_CHANGED) from exc
 
 
 def lock_tokens(db: Session, token_ids: list[int | None]) -> None:
@@ -379,6 +423,14 @@ def lock_tokens(db: Session, token_ids: list[int | None]) -> None:
         db.execute(select(ApiToken).where(ApiToken.id.in_(ids)).order_by(ApiToken.id).with_for_update())
 
 
+def require_rows(unit: Unit) -> Unit:
+    """A unit without rows is one whose entries were read and then vanished, between the read and the lock (an account
+    deletion committed in between, the only way): nothing of the entry is left, which is the 404 of the routes."""
+    if not unit.rows:
+        raise ApiError(status.HTTP_404_NOT_FOUND, "not_found", NOT_FOUND)
+    return unit
+
+
 def as_http_error(exc: Exception) -> Exception:
     """The service's own exceptions as the answers of the routes; anything else stays as it is."""
     if isinstance(exc, NotUndoable):
@@ -387,9 +439,6 @@ def as_http_error(exc: Exception) -> Exception:
         return ApiError(status.HTTP_409_CONFLICT, "already_undone", ALREADY_UNDONE)
     if isinstance(exc, UndoConflict):
         return ApiError(status.HTTP_409_CONFLICT, "undo_conflict", str(exc))
-    if isinstance(exc, IntegrityError):
-        # A row that changed between its check and its write (a concurrent create on the same unique key).
-        return ApiError(status.HTTP_409_CONFLICT, "undo_conflict", "Entry cannot be undone: the row changed since.")
     return exc
 
 
@@ -404,11 +453,12 @@ def undo_entry(db: Session, ctx: AuthContext, request: Request, entry_id: int) -
         # The lock first, then the unit read afresh under it: a second undo of the same unit that waited here
         # sees the markers the first one committed (already undone), not the rows from before the wait.
         lock_tokens(db, [entry.api_token_id])
-        unit = load_unit(db, entry)
+        unit = require_rows(load_unit(db, entry))
         if unit.undone:
             raise AlreadyUndone()
         if not unit.undoable:
             raise NotUndoable()
+        lock_rows(db, ctx.user.id, [unit])
         apply_unit(db, ctx, unit, request.state.request_id)
         db.commit()
     except BaseException as exc:
@@ -426,15 +476,21 @@ def undo_since(db: Session, ctx: AuthContext, request: Request, audit_id: int) -
         raise ApiError(status.HTTP_404_NOT_FOUND, "not_found", NOT_FOUND)
     undone = skipped = 0
     try:
-        # The units are named before the lock (which token rows to lock); each unit's rows are read afresh
-        # under it by its checks, so a unit undone meanwhile is judged by what is committed now.
+        # The units are named before the lock (which token rows to lock); then they are read afresh under it, so a
+        # unit undone meanwhile is judged by what is committed now. Every row the pending units compare is locked
+        # before the first of them is written, whatever their order.
         units = units_since(db, ctx.user.id, audit_id)
         lock_tokens(db, [unit.rows[0].api_token_id for unit in units])
         units = units_since(db, ctx.user.id, audit_id)
+        pending = []
         for unit in units:
+            require_rows(unit)
             if unit.undone or not unit.undoable:
                 skipped += 1
-                continue
+            else:
+                pending.append(unit)
+        lock_rows(db, ctx.user.id, pending)
+        for unit in pending:
             apply_unit(db, ctx, unit, request.state.request_id)
             undone += 1
         db.commit()

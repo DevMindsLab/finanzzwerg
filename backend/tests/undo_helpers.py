@@ -3,16 +3,20 @@ its own unit), the two undo routes, and reads of the audit log and the markers."
 from __future__ import annotations
 
 import itertools
+import threading
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
+from sqlalchemy import event
 from agent_helpers import WRITE_ALL
-from app.database import SessionLocal
+from app.database import SessionLocal, engine
 from app.models import AuditLog
 from app.services.auth_service import auth_service
 from app.services.limits_service import validate_limits
 from app.services.token_service import token_service
 from helpers import API, auth
+from lock_helpers import TIMEOUT, request_in_thread
 
 AUDIT = f"{API}/audit"
 UNDOABLE_ACTIONS = {
@@ -96,3 +100,41 @@ def all_rows(db, user_id: int) -> list[AuditLog]:
 def audit_count() -> int:
     with SessionLocal() as session:
         return session.query(AuditLog).count()
+
+
+@contextmanager
+def held_after(match, call):
+    """`call` (one request) in its own thread, held right after the first of its statements that `match` selects, until
+    the block ends. Yields the dict that receives its response and a `join` for the threads of further requests, which
+    are let go and joined with the first at the end; only then is the listener removed (a listener removed while a
+    cursor event iterates them is a 500)."""
+    held = threading.Event()
+    release = threading.Event()
+    threads: list[threading.Thread] = []
+
+    def after_cursor(conn, cursor, statement, parameters, context, executemany) -> None:
+        if held.is_set() or not match(statement):
+            return
+        held.set()
+        if not release.wait(TIMEOUT):
+            raise RuntimeError("the request was never released after the statement it was held at")
+
+    def join(thread: threading.Thread) -> None:
+        threads.append(thread)
+
+    event.listen(engine, "after_cursor_execute", after_cursor)
+    thread, outcome = request_in_thread(call)
+    threads.append(thread)
+    try:
+        assert held.wait(TIMEOUT), "the request never reached the statement it is held at"
+        yield outcome, join
+    finally:
+        release.set()
+        for pending in threads:
+            pending.join(TIMEOUT)
+        event.remove(engine, "after_cursor_execute", after_cursor)
+
+
+def anchor_read(statement: str) -> bool:
+    """An undo route's first read: the entry by its id (before anything is locked)."""
+    return "FROM audit_log" in statement and "audit_log.id = " in statement

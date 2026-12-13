@@ -40,6 +40,7 @@ def _state(**overrides) -> dict:
         "status": "uncategorized",
         "hash": _compute_hash(date(2026, 1, 5), Decimal("-12.50"), "Coffee"),
         "import_job_id": None,
+        "raw_data": None,
         **overrides,
     }
 
