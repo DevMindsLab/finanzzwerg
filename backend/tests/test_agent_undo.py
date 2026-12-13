@@ -490,7 +490,12 @@ def test_undo_of_a_budget_delete_conflicts_when_another_budget_took_the_place(cl
 
     response = undo(client, jwt, entry.id)
 
-    assert response.status_code == 409 and response.json()["code"] == "undo_conflict", response.text
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": f"Entry {entry.id} cannot be undone: a budget for that category exists.",
+        "code": "undo_conflict",
+        "request_id": response.headers["X-Request-ID"],
+    }
     db.expire_all()
     assert db.get(Budget, budget["id"]) is None and db.get(Budget, other["id"]) is not None
     assert undo_rows(db, writer.user.id) == []
@@ -534,7 +539,14 @@ def test_undo_of_a_preset_delete_conflicts_when_the_name_is_taken(client, make_u
     entry = entry_by_action(db, writer.token.id, "preset.delete")
     other = client.post(f"{PRESETS}/", headers=auth(jwt), json={"name": "bank", "profile": {}}).json()
 
-    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": f"Entry {entry.id} cannot be undone: a preset of that name exists.",
+        "code": "undo_conflict",
+        "request_id": response.headers["X-Request-ID"],
+    }
 
     db.expire_all()
     assert db.get(CSVPreset, preset["id"]) is None and db.get(CSVPreset, other["id"]) is not None
@@ -578,7 +590,14 @@ def test_undo_of_a_category_delete_conflicts_when_the_name_is_taken(client, make
     entry = entry_by_action(db, writer.token.id, "category.delete")
     other = client.post(f"{CATEGORIES}/", headers=auth(jwt), json={"name": "Kiosk"}).json()
 
-    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": f"Entry {entry.id} cannot be undone: a category of that name exists.",
+        "code": "undo_conflict",
+        "request_id": response.headers["X-Request-ID"],
+    }
 
     db.expire_all()
     assert db.get(Category, created["id"]) is None and db.get(Category, other["id"]) is not None
@@ -674,27 +693,80 @@ def test_undo_of_a_category_delete_conflicts_when_a_link_changed_since(client, m
 
 
 def test_undo_of_a_category_create_conflicts_when_something_references_it(client, make_user, db):
+    """A transaction, a rule or a budget that points at the created category refuses its deletion; the answer names the
+    entry and says what references it. Gone one by one, the conflict goes with the last one."""
     email, jwt = make_user()
     writer = fresh_agent(db, email)
     created = client.post(f"{CATEGORIES}/", headers=writer.headers, json={"name": "Kiosk"}).json()
     entry = entry_by_action(db, writer.token.id, "category.create")
     txn = manual(client, jwt, category_id=created["id"])
+    expected = {"detail": f"Entry {entry.id} cannot be undone: a transaction, rule or budget references it.", "code": "undo_conflict"}
 
-    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409, response.text
+    assert {k: v for k, v in response.json().items() if k != "request_id"} == expected
     assert db.get(Category, created["id"]) is not None and txn_row(db, txn["id"]).category_id == created["id"]
 
     assert client.patch(f"{TXNS}/{txn['id']}", headers=auth(jwt), json={"category_id": None, "status": "uncategorized"}).status_code == 200
     rule = client.post(f"{RULES}/", headers=auth(jwt), json={"name": "x", "pattern": "x", "category_id": created["id"]}).json()
-    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    assert undo(client, jwt, entry.id).json()["detail"] == expected["detail"]
     assert client.delete(f"{RULES}/{rule['id']}", headers=auth(jwt)).status_code == 204
     budget = client.post(f"{BUDGETS}/", headers=auth(jwt), json={"category_id": created["id"], "amount": "1.00"}).json()
-    assert undo(client, jwt, entry.id).json()["code"] == "undo_conflict"
+    assert undo(client, jwt, entry.id).json()["detail"] == expected["detail"]
     assert client.delete(f"{BUDGETS}/{budget['id']}", headers=auth(jwt)).status_code == 204
 
     assert undo(client, jwt, entry.id).json() == {"undone": 1, "skipped": 0}
 
     db.expire_all()
     assert db.get(Category, created["id"]) is None
+
+
+def test_undo_of_a_rule_delete_conflicts_when_its_category_is_gone(client, make_user, db):
+    """The user deleted the rule's category after the agent's delete: the rule would point at nothing, so the restore
+    is refused, naming the entry and the missing parent. The unit changes nothing."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    food = create_category(client, jwt, "Kiosk")
+    rule = client.post(f"{RULES}/", headers=auth(jwt), json={"name": "coffee", "pattern": "cof", "category_id": food["id"]}).json()
+    assert client.delete(f"{RULES}/{rule['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "rule.delete")
+    assert client.delete(f"{CATEGORIES}/{food['id']}", headers=auth(jwt)).status_code == 204
+
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": f"Entry {entry.id} cannot be undone: its category is gone.",
+        "code": "undo_conflict",
+        "request_id": response.headers["X-Request-ID"],
+    }
+    db.expire_all()
+    assert db.get(Rule, rule["id"]) is None
+    assert undo_rows(db, writer.user.id) == [] and agent_rows(db, writer.token.id)[0].undone_at is None
+
+
+def test_undo_of_a_transaction_delete_conflicts_when_its_import_job_is_gone(client, make_user, db):
+    """The user cleared the import history after the agent deleted an imported row: its import job is gone, so the
+    restore is refused, naming the entry and the missing parent."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]])
+    imported = client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"][0]
+    assert client.delete(f"{TXNS}/{imported['id']}", headers=writer.headers).status_code == 204
+    entry = entry_by_action(db, writer.token.id, "transaction.delete")
+    assert client.delete(f"{API}/imports/", headers=auth(jwt)).status_code == 204
+
+    response = undo(client, jwt, entry.id)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": f"Entry {entry.id} cannot be undone: its import job is gone.",
+        "code": "undo_conflict",
+        "request_id": response.headers["X-Request-ID"],
+    }
+    assert txn_row(db, imported["id"]) is None
+    assert undo_rows(db, writer.user.id) == [] and agent_rows(db, writer.token.id)[0].undone_at is None
 
 
 def test_undo_of_a_category_update_writes_the_name_back(client, make_user, db):
@@ -1264,3 +1336,56 @@ def test_undo_waits_for_a_write_of_the_same_token(client, make_user, db):
     assert (row.description, row.category_id, row.status.value) == ("Tea", food["id"], "categorized")
     assert [r.action for r in agent_rows(db, writer.token.id)] == ["transaction.categorize", "transaction.update"]
     assert undo_rows(db, writer.user.id) == []
+
+
+def test_a_second_undo_that_waited_for_the_token_lock_answers_already_undone(client, make_user, db):
+    """Two undos of one single-row unit: the first holds the token's row lock, the second waits there, its anchor read
+    already done. Under the lock the unit is read afresh (populate_existing), so the second sees the markers the first
+    committed: 409 already_undone and one audit.undo row. On the anchor it read before the wait it would judge the
+    restored row a conflict."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, food, entry = categorized_pair(client, jwt, db, writer)
+    assert [r.id for r in agent_rows(db, writer.token.id)] == [entry.id]  # the anchor is the whole unit
+
+    with held_after(is_lock, lambda: undo(client, jwt, entry.id)) as (first, join):
+        second_thread, second = request_in_thread(lambda: undo(client, jwt, entry.id))
+        join(second_thread)
+        wait_for_lock_waiters(1)
+        assert "response" not in second, "the second undo did not wait for the first"
+
+    assert first["response"].status_code == 200, first["response"].text
+    assert second["response"].status_code == 409, second["response"].text
+    assert second["response"].json() == {
+        "detail": "This entry was already undone.",
+        "code": "already_undone",
+        "request_id": second["response"].headers["X-Request-ID"],
+    }
+    row = txn_row(db, txn["id"])
+    assert (row.category_id, row.status.value) == (None, "uncategorized")
+    marked, = undo_rows(db, writer.user.id)
+    assert [r.undone_by_entry_id for r in agent_rows(db, writer.token.id)] == [marked.id]
+
+
+def test_undo_since_skips_a_unit_undone_while_it_waited_for_the_token_lock(client, make_user, db):
+    """A single undo of the newest unit holds the token's row while an undo-since of the whole range arrives, reads its
+    units and waits for the lock. Read again under it, the unit undone meanwhile counts as skipped; on the units read
+    before the wait it would apply that unit again and conflict on the restored row."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    txn, kiosk, first, second = ignored_after_categorize(client, jwt, db, writer)
+
+    with held_after(is_lock, lambda: undo(client, jwt, second.id)) as (one, join):
+        since_thread, since = request_in_thread(lambda: undo_since(client, jwt, first.id))
+        join(since_thread)
+        wait_for_lock_waiters(1)
+        assert "response" not in since, "the undo-since did not wait for the single undo"
+
+    assert one["response"].json() == {"undone": 1, "skipped": 0}, one["response"].text
+    assert since["response"].status_code == 200, since["response"].text
+    assert since["response"].json() == {"undone": 1, "skipped": 1}
+    row = txn_row(db, txn["id"])
+    assert (row.category_id, row.status.value) == (None, "uncategorized")
+    marked = undo_rows(db, writer.user.id)
+    assert [m.resource_id for m in marked] == [str(second.id), str(first.id)]  # the single undo's, then the undo-since's
+    assert [m.after for m in marked] == [{"undone_entry_ids": [second.id]}, {"undone_entry_ids": [first.id]}]
