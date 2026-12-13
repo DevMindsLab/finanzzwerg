@@ -47,7 +47,7 @@ Every request carries the credential in the `Authorization` header as a bearer t
 | `daily_writes` | 2000 | a JSON integer ≥ 0 | the integer |
 | `allow_delete` | `false` | `true` or `false` | the boolean |
 
-A number or a plain decimal string: digits with an optional fraction — no exponent notation (`1e30`), sign, spaces, underscores or digits outside ASCII (`１２`); a JSON number counts as its decimal value. A count must be a JSON integer: `"5"`, `5.0` and `true` are refused. The messages: `Unknown limit: <key>.`, `Limit <key> must be a whole number or null.`, `Limit <key> must be at least <minimum>.` (1 for `max_bulk`, 0 for the rest), `Limit <key> must be an amount.`, `Limit <key> must be at most 1000000.`, `Limit allow_delete must be true or false (or null).`, `Limits must be a dict with the named limits as keys.`
+A number or a plain decimal string: digits with an optional fraction — no exponent notation (`1e30`), sign, spaces, underscores or digits outside ASCII (`１２`); a JSON number counts as its decimal value. A count must be a JSON integer: `"5"`, `5.0` and `true` are refused. The messages: `Unknown limit: <key>.`, `Limit <key> must be a whole number or null.`, `Limit <key> must be at least <minimum>.` (1 for `max_bulk`, 0 for the rest), `Limit <key> must be an amount.`, `Limit <key> must be at most 1000000.`, `Limit allow_delete must be true or false (or null).` A `limits` that is neither an object nor `null` (a list, a string, a number) never reaches the service: the body field is a dict or null (`TokenLimitsBody`, `backend/app/schemas/token.py`), so on create and on update request validation refuses it with the list-shaped 422 (`Input should be a valid dictionary`, `loc` `["body", "limits"]`). `Limits must be a dict with the named limits as keys.` is what `validate_limits` raises for a caller that hands it such a value — not an answer of the API.
 
 The listing shows `limits` (the stored overrides: `null`, or a key missing from the object, means the default) and `effective_limits` (the overrides merged with the defaults — the values the write paths judge, section 11; computed, never stored).
 
@@ -66,8 +66,8 @@ Authentication is resolved first, so a revoked or paused token on a forbidden pa
 |---|---|
 | `read` | every GET/HEAD/OPTIONS request: transactions, inbox, export, categories, rules, imports, presets, budgets, dashboard, analytics. Mandatory part of every token. |
 | `propose` | create proposals (M3) |
-| `write:transactions` | categorise, create, edit transactions |
-| `write:rules` | create, edit, delete rules |
+| `write:transactions` | categorise one transaction, categorise in bulk (`POST /api/v1/transactions/bulk-categorize`), create, edit and delete transactions — a `DELETE` is held to the limit `allow_delete` too (section 11) |
+| `write:rules` | create, edit, delete rules, and run them over the transactions (`POST /api/v1/rules/apply`) |
 | `write:categories` | manage categories |
 | `write:budgets` | manage budgets |
 | `write:imports` | start CSV imports, manage import presets |
@@ -83,7 +83,7 @@ How the guard decides (`scope_guard` in `backend/app/api/scopes.py`): a user ses
 | `imports`, `presets` | `write:imports` |
 | `proposals` (not built yet) | `propose` |
 
-**Milestone M2 (current): `read` and every `write:*` scope can be granted.** `propose` stays a reserved name until M3: `POST /api/v1/tokens/` and `PATCH /api/v1/tokens/{token_id}` answer 422 `The propose scope is not available before milestone M3.` for a set that names it. An unknown scope answers `Unknown scopes: <name>.`; a non-empty set without `read` answers `Every token needs the 'read' scope.`; an empty list is a request validation error (the list-shaped 422). A token without the scope of a path's prefix answers 403 `Token lacks scope '…'`.
+**Milestone M2 (current): `read` and every `write:*` scope can be granted.** `propose` stays a reserved name until M3: `POST /api/v1/tokens/` and `PATCH /api/v1/tokens/{token_id}` answer 422 `The propose scope is not available before milestone M3.` for a set that names it. Unknown scopes answer `Unknown scopes: <name>.` with every unknown name of the set, sorted and joined by a comma (`Unknown scopes: aaa, zzz.` for two); a non-empty set without `read` answers `Every token needs the 'read' scope.`; an empty list is a request validation error (the list-shaped 422). A token without the scope of a path's prefix answers 403 `Token lacks scope '…'`.
 
 **Closed to agents for writes, whatever the scopes** (`NEVER_FOR_AGENTS_BY_METHOD`, same file; reading stays a read):
 
@@ -190,7 +190,7 @@ The endpoints are the same for both actors and answer the same. What differs for
 - a request that carries an `Idempotency-Key` is made once per key (section 13);
 - the writes of one token run one after another (section 11).
 
-**Manual transaction** — `POST /api/v1/transactions/` with `date`, `amount`, `description` (1..500 characters after trimming) and an optional `category_id` (one of your own categories, otherwise 404 `Category not found.`). The 201 response is the transaction: `status` is `categorized` when a category was given, else `uncategorized`; `import_job_id` and `raw_data` are null. Amount rules — send a decimal string with two places:
+**Manual transaction** — `POST /api/v1/transactions/` with `date`, `amount`, `description` (1..500 characters after trimming) and an optional `category_id` (one of your own categories, otherwise 404 `Category not found.`). The 201 response is the transaction: `status` is `categorized` when a category was given, else `uncategorized`, and `import_job_id` is null. It has no `raw_data` key at all (`TransactionResponse`): the listings show `raw_data` — null for a manual entry — only with `include_raw=true` (section 6). Amount rules — send a decimal string with two places:
 
 | Case | Result |
 |---|---|
@@ -302,7 +302,7 @@ The five limits of section 2 are judged on an agent's write path, inside the wri
 
 ## 12. Undo (user only)
 
-Undo is for the user: both routes are under `/api/v1/audit/`, an agent token answers 403 (`backend/app/services/undo_service.py`).
+Undo is for the user: both routes are under `/api/v1/audit/`, a prefix no agent token reaches whatever its scopes — the scope guard answers 403 `Not allowed with an agent token.` before the undo service is called (`NEVER_FOR_AGENTS` and `scope_guard` in `backend/app/api/scopes.py`).
 
 **The unit is one agent request**: the audit rows of one token with one `request_id` and one `created_at`. A request writes its rows in one transaction and `now()` is that transaction's time, so they share it to the microsecond; a client that reuses an `X-Request-ID` for two requests gets two units. A unit is undone as a whole, in one transaction, or not at all.
 
@@ -347,7 +347,7 @@ An agent's write that carries an `Idempotency-Key` header is made once per token
 
 **What is stored, and when.** Only a 2xx is stored — the status and the JSON body (a 204 as the status alone) — once the last byte of the answer was sent, in a session of its own. So a replayed create answers the stored 201 (not the 409 of the name the first run took), and a replayed upload the stored 202, stored before the import ran: a retry during a long import replays it, a crash in the import strands nothing. A 4xx leaves the key free — raised inside the transaction it rolls the key row back, answered after it the row is released: nothing was written, and the same key can be retried, a 404 included. Anything else (a 5xx, a timeout) leaves the row as it is.
 
-**A failed request leaves the key free.** The key row is written in the write's own transaction: a write that fails inside it rolls back with its row — the limits, a taken name, a failing change — and a request refused before the transaction (request validation, a missing scope, the rate limit, a category that is not the user's) never reaches the key. Either way the key works afterwards.
+**A failed request leaves the key free.** The key row is written in the write's own transaction: a write that fails inside it rolls back with its row — the limits, a taken name, a failing change, and on `POST /api/v1/budgets/` a category that is not the user's (that route checks the category's ownership inside the block, after the key was claimed, so the rollback takes the key row with it) — and a request refused before the transaction (request validation, a missing scope, the rate limit, a category that is not the user's on every other route that names one) never reaches the key. Either way the key works afterwards.
 
 **The replay** is a request like any other: it is rate-limited, a paused or revoked token is refused as usual (401), and its answer carries the replaying request's own `X-Request-ID`, next to `Idempotent-Replayed: true`. The first answer carries no such header.
 

@@ -4,7 +4,7 @@
 
 API base path: /api/v1 — OpenAPI document: /api/openapi.json — Swagger UI: /api/docs
 
-Authentication: every authenticated request sends an `Authorization: Bearer <token>` header with either the session JWT from POST /api/v1/auth/login (browsers, scripts acting as the user) or an agent token (`fzw_…`, created under POST /api/v1/tokens/). Since milestone M2 an agent token reads everything and writes within its scopes (`read` and five `write:*` scopes for transactions, rules, categories, budgets and imports), held to per-token limits and a rate limit, and every change it makes is audited and can be undone by the user; a write may carry an `Idempotency-Key` so that a retry is made exactly once. The `propose` scope follows with milestone M3.
+Authentication: every authenticated request sends an `Authorization: Bearer <token>` header with either the session JWT from POST /api/v1/auth/login (browsers, scripts acting as the user) or an agent token (`fzw_…`, created under POST /api/v1/tokens/). Since milestone M2 an agent token reads everything and writes within its scopes (`read` and five `write:*` scopes for transactions, rules, categories, budgets and imports), held to per-token limits and a rate limit. Every change an agent makes is audited, and each of its requests can be undone by the user as a whole — only the start of an import has no inverse. A write may carry an `Idempotency-Key`: a retry with the same key replays the stored 2xx answer instead of writing again, which is the proof that the write happened exactly once; a 5xx or a timeout promises nothing, so read the resource before sending the write anew. The `propose` scope follows with milestone M3.
 
 ## Docs
 
