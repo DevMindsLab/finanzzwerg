@@ -64,3 +64,19 @@ class TransactionListResponse(BaseModel):
     page: int
     page_size: int
     pages: int
+
+
+class TransactionResponseWithRaw(TransactionResponse):
+    """List item with the import's original row; only sent when asked for."""
+
+    raw_data: dict | None = None
+
+
+class TransactionListResponseWithRaw(BaseModel):
+    """Same shape as TransactionListResponse, items carry raw_data."""
+
+    items: list[TransactionResponseWithRaw]
+    total: int
+    page: int
+    page_size: int
+    pages: int

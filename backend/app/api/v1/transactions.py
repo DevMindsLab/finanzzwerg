@@ -1,12 +1,17 @@
+from collections.abc import Iterator
+import csv
+import io
+import json
 from datetime import date
 from decimal import Decimal
 
 from fastapi import APIRouter, HTTPException, Query, status
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.api.deps import DB, CurrentUser, require_owned_category
-from app.models.transaction import TransactionStatus
+from app.models.transaction import Transaction, TransactionStatus
 from app.models.user import User
 from app.schemas.rule import RuleCreate
 from app.schemas.transaction import (
@@ -14,12 +19,41 @@ from app.schemas.transaction import (
     TransactionCategorize,
     TransactionListResponse,
     TransactionResponse,
+    TransactionResponseWithRaw,
     TransactionUpdate,
 )
 from app.services.rule_service import rule_service
 from app.services.transaction_service import transaction_service
 
 router = APIRouter()
+
+# Export cap: if the filter matches more than this, the request is refused.
+EXPORT_ROW_LIMIT = 50_000
+
+# Fixed, documented column order of the CSV export. Dates are ISO (YYYY-MM-DD),
+# amounts signed with a decimal point, raw_data is JSON text ("" when null).
+EXPORT_CSV_COLUMNS = ["id", "date", "amount", "description", "category_id", "status", "raw_data"]
+
+
+def _csv_stream(txns) -> Iterator[str]:
+    """RFC 4180 CSV stream: header row, quoted fields, UTF-8 without BOM."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(EXPORT_CSV_COLUMNS)
+    yield buf.getvalue()
+    for t in txns:
+        buf.seek(0)
+        buf.truncate()
+        writer.writerow([
+            t.id,
+            t.date.isoformat(),
+            str(t.amount),
+            t.description,
+            "" if t.category_id is None else t.category_id,
+            t.status.value,
+            json.dumps(t.raw_data) if t.raw_data is not None else "",
+        ])
+        yield buf.getvalue()
 
 
 @router.get("/", response_model=TransactionListResponse)
@@ -34,10 +68,12 @@ def list_transactions(
     amount_min: Decimal | None = None,
     amount_max: Decimal | None = None,
     transaction_type: str | None = Query(default=None, pattern="^(income|expense)$"),
+    sort: str = Query(default="date:desc", pattern="^(date|amount|description|id)(:(asc|desc))?$"),
+    include_raw: bool = False,
     db: Session = DB,
     current_user: User = CurrentUser,
 ):
-    return transaction_service.get_list(
+    result = transaction_service.get_list(
         db,
         current_user.id,
         page=page,
@@ -50,7 +86,14 @@ def list_transactions(
         amount_min=amount_min,
         amount_max=amount_max,
         transaction_type=transaction_type,
+        sort=sort,
+        include_raw=include_raw,
     )
+    if include_raw:
+        # Response instances are handed back verbatim so raw_data survives; the
+        # declared response_model above stays the flag-less shape.
+        return JSONResponse(content=result.model_dump(mode="json"))
+    return result
 
 
 @router.get("/inbox", response_model=TransactionListResponse)
@@ -84,6 +127,60 @@ def get_inbox(
 @router.get("/inbox/count", response_model=dict)
 def get_inbox_count(db: Session = DB, current_user: User = CurrentUser):
     return {"count": transaction_service.get_inbox_count(db, current_user.id)}
+
+
+# Declared before the dynamic /{txn_id} route, so "export" is never parsed as a
+# transaction id.
+@router.get("/export")
+def export_transactions(
+    format: str = Query(default="csv", pattern="^(json|csv)$"),
+    status: TransactionStatus | None = None,
+    category_id: int | None = None,
+    search: str | None = Query(default=None, max_length=200),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    amount_min: Decimal | None = None,
+    amount_max: Decimal | None = None,
+    transaction_type: str | None = Query(default=None, pattern="^(income|expense)$"),
+    db: Session = DB,
+    current_user: User = CurrentUser,
+):
+    q = transaction_service.get_filtered_query(
+        db,
+        current_user.id,
+        status=status,
+        category_id=category_id,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+        amount_min=amount_min,
+        amount_max=amount_max,
+        transaction_type=transaction_type,
+    )
+
+    # Count first, then stream: a filter that matches too much is refused
+    # before a single row leaves the database.
+    count = q.count()
+    if count > EXPORT_ROW_LIMIT:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Export exceeds the limit of {EXPORT_ROW_LIMIT} rows. Narrow the filter.",
+        )
+
+    q = q.order_by(Transaction.date.desc(), Transaction.id.desc())
+
+    if format == "json":
+        items = [TransactionResponseWithRaw.model_validate(t).model_dump(mode="json") for t in q.all()]
+        return JSONResponse(content=items)
+
+    # The row cap above bounds memory, so rows are materialised here and the
+    # response streams chunk-wise. A server-side cursor (yield_per) would keep
+    # its transaction open after the stream and block later table locks.
+    return StreamingResponse(
+        _csv_stream(q.all()),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="transactions.csv"'},
+    )
 
 
 @router.get("/{txn_id}", response_model=TransactionResponse)
