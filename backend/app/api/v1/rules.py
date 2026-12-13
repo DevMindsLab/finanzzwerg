@@ -41,7 +41,7 @@ def create_rule(
         rule = rule_service.create(db, data, current_user.id)
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
     _apply_rules(db, current_user.id, apply_mode)
     return rule
@@ -68,7 +68,7 @@ def update_rule(
     try:
         rule = rule_service.update(db, rule_id, data, current_user.id)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
     if not rule:
         raise HTTPException(status_code=404, detail="Rule not found.")
     _apply_rules(db, current_user.id, apply_mode)

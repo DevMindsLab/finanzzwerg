@@ -69,7 +69,7 @@ class BodySizeLimitMiddleware:
                 # server handle it like any other aborted request.
                 raise
             response = JSONResponse(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                 content={"detail": f"Request body exceeds the {limit_mb} MB limit."},
             )
             await response(scope, receive, send)

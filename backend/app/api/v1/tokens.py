@@ -30,10 +30,10 @@ def create_token(data: TokenCreate, request: Request, db: Session = DB, ctx: Aut
     try:
         scopes = normalize_scopes(data.scopes)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     if scopes != AVAILABLE_SCOPES:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Only the read scope is available so far."
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Only the read scope is available so far."
         )
     # One transaction for the token and its audit entry: the service only flushes, the commit below is for both.
     token, secret = token_service.create(db, ctx.user.id, data.name, scopes, data.expires_in_days, commit=False)
