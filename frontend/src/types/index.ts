@@ -56,6 +56,38 @@ export interface Transaction {
   updated_at: string;
 }
 
+// ── API tokens ────────────────────────────────────────────────────────────────
+
+export interface ApiToken {
+  id: number;
+  name: string;
+  prefix: string;
+  scopes: string[];
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface ApiTokenCreate {
+  name: string;
+  scopes: string[];
+  expires_in_days: number | null;
+  password: string;
+}
+
+/** Response of POST /tokens/ — carries the secret exactly once. Never persist it. */
+export interface ApiTokenCreated extends ApiToken {
+  token: string;
+}
+
+export interface TransactionCreate {
+  date: string; // YYYY-MM-DD
+  amount: string; // dot decimal separator, expenses negative
+  description: string;
+  category_id: number | null;
+}
+
 export interface TransactionListResponse {
   items: Transaction[];
   total: number;
@@ -91,6 +123,9 @@ export interface TransactionFilters {
 // ── Rules ─────────────────────────────────────────────────────────────────────
 
 export type MatchType = "substring" | "exact" | "regex";
+
+/** Which transactions a rule application touches: uncategorized only (backend default) or all but ignored. */
+export type RuleApplyMode = "inbox" | "all";
 
 export interface Rule {
   id: number;

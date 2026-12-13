@@ -3,13 +3,15 @@ import { useSearchParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import toast from "react-hot-toast";
-import { Search, SlidersHorizontal, X, Pencil, Zap } from "lucide-react";
+import { Search, SlidersHorizontal, X, Pencil, Zap, Plus } from "lucide-react";
 import { transactionsApi } from "@/api/transactions";
 import { categoriesApi } from "@/api/categories";
 import { rulesApi } from "@/api/rules";
-import type { TransactionStatus, MatchType } from "@/types";
+import type { TransactionCreate, TransactionStatus, MatchType } from "@/types";
 import { formatCurrency, formatDate, amountColor } from "@/lib/utils";
+import { normalizeAmount } from "@/lib/amount";
 import Badge from "@/components/ui/Badge";
+import Button from "@/components/ui/Button";
 import Select from "@/components/ui/Select";
 import Modal from "@/components/ui/Modal";
 import Input from "@/components/ui/Input";
@@ -40,12 +42,20 @@ function countActiveFilters(f: Filters) {
 
 const fieldClass = "rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-brand-500 dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100";
 
+/** Today's date in the local timezone as YYYY-MM-DD (the format the API expects). */
+function todayISO(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export default function TransactionsPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const [searchParams] = useSearchParams();
   const [editingCategoryId, setEditingCategoryId] = useState<number | null>(null);
   const [createRuleDesc, setCreateRuleDesc] = useState<string | null>(null);
+  const [showCreateTxn, setShowCreateTxn] = useState(false);
 
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
@@ -132,6 +142,19 @@ export default function TransactionsPage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const createTxnMutation = useMutation({
+    mutationFn: (payload: TransactionCreate) => transactionsApi.create(payload),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["transactions"] });
+      qc.invalidateQueries({ queryKey: ["inbox"] });
+      qc.invalidateQueries({ queryKey: ["inbox-count"] });
+      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      qc.invalidateQueries({ queryKey: ["budgets"] });
+      toast.success(t("transactions.created"));
+      setShowCreateTxn(false);
+    },
+  });
+
   const setFilter = (k: keyof Filters) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     setFilters((f) => ({ ...f, [k]: e.target.value }));
     setPage(1);
@@ -207,6 +230,11 @@ export default function TransactionsPage() {
             </span>
           )}
         </button>
+
+        {/* Manual transaction */}
+        <Button icon={<Plus className="w-4 h-4" />} onClick={() => setShowCreateTxn(true)}>
+          {t("transactions.create")}
+        </Button>
       </div>
 
       {/* Filter panel */}
@@ -363,6 +391,20 @@ export default function TransactionsPage() {
         </div>
       )}
 
+      {/* Create Transaction Modal */}
+      {showCreateTxn && (
+        <CreateTransactionModal
+          categoryOptions={categoryOptions}
+          isPending={createTxnMutation.isPending}
+          error={createTxnMutation.error?.message ?? null}
+          onSave={(payload) => createTxnMutation.mutate(payload)}
+          onClose={() => {
+            setShowCreateTxn(false);
+            createTxnMutation.reset();
+          }}
+        />
+      )}
+
       {/* Create Rule Modal */}
       {createRuleDesc !== null && (
         <CreateRuleModal
@@ -376,6 +418,121 @@ export default function TransactionsPage() {
         />
       )}
     </div>
+  );
+}
+
+// ── CreateTransactionModal ────────────────────────────────────────────────────
+
+const CREATE_TXN_FORM_ID = "create-transaction-form";
+
+function CreateTransactionModal({
+  categoryOptions,
+  isPending,
+  error,
+  onSave,
+  onClose,
+}: {
+  categoryOptions: { value: number; label: string }[];
+  isPending: boolean;
+  error: string | null;
+  onSave: (payload: TransactionCreate) => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const [date, setDate] = useState(todayISO());
+  const [amount, setAmount] = useState("");
+  const [description, setDescription] = useState("");
+  const [categoryId, setCategoryId] = useState("");
+
+  // "" is the explicit "no category" option and is sent as null
+  const allCategoryOptions = [
+    { value: "", label: t("transactions.no_category") },
+    ...categoryOptions.map((c) => ({ value: String(c.value), label: c.label })),
+  ];
+
+  const normalizedAmount = normalizeAmount(amount);
+  const amountTouched = amount.trim() !== "";
+  const amountError = amountTouched && normalizedAmount === null ? t("transactions.amount_invalid") : undefined;
+
+  const canSave = date !== "" && normalizedAmount !== null && description.trim().length > 0 && description.length <= 500;
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSave || normalizedAmount === null) return;
+    onSave({
+      date,
+      amount: normalizedAmount,
+      description: description.trim(),
+      category_id: categoryId === "" ? null : parseInt(categoryId, 10),
+    });
+  };
+
+  return (
+    <Modal
+      isOpen
+      onClose={onClose}
+      title={t("transactions.create_title")}
+      footer={
+        <>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 bg-white hover:bg-slate-50 transition-colors dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600"
+          >
+            {t("common.cancel")}
+          </button>
+          <button
+            type="submit"
+            form={CREATE_TXN_FORM_ID}
+            disabled={!canSave || isPending}
+            className="px-4 py-2 text-sm font-medium rounded-lg bg-brand-600 text-white hover:bg-brand-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {t("common.save")}
+          </button>
+        </>
+      }
+    >
+      <form id={CREATE_TXN_FORM_ID} onSubmit={handleSubmit} className="space-y-4">
+        <Input
+          label={t("transactions.label_date")}
+          type="date"
+          value={date}
+          onChange={(e) => setDate(e.target.value)}
+          required
+        />
+        <Input
+          label={t("transactions.label_amount")}
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          placeholder={t("transactions.amount_placeholder")}
+          hint={t("transactions.amount_hint")}
+          error={amountError}
+          inputMode="decimal"
+          autoComplete="off"
+          required
+          autoFocus
+        />
+        <Input
+          label={t("transactions.label_description")}
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          maxLength={500}
+          required
+        />
+        <Select
+          label={t("transactions.col_category")}
+          options={allCategoryOptions}
+          value={categoryId}
+          onChange={(e) => setCategoryId(e.target.value)}
+        />
+
+        {error && (
+          <p className="text-sm text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
+            {error}
+          </p>
+        )}
+      </form>
+    </Modal>
   );
 }
 
