@@ -46,6 +46,9 @@ class RuleService:
         return db.query(Rule).filter(Rule.id == rule_id, Rule.user_id == user_id).first()
 
     def create(self, db: Session, data: RuleCreate, user_id: int) -> Rule:
+        # Sync endpoint -> threadpool: the compile guard spawns a child, so it
+        # must run here and not in a body validator on the event loop.
+        validate_regex_pattern(data.pattern, data.match_type)
         rule = Rule(**data.model_dump(), user_id=user_id)
         db.add(rule)
         db.commit()
@@ -58,8 +61,11 @@ class RuleService:
             return None
         changes = data.model_dump(exclude_unset=True)
         # The schema can only check updates carrying both fields; a regex rule
-        # must compile in the combination that is about to be stored.
-        validate_regex_pattern(changes.get("pattern", rule.pattern), changes.get("match_type", rule.match_type))
+        # must compile in the combination that is about to be stored. Updates
+        # touching neither field skip the check, so a legacy rule with an
+        # unusable stored pattern stays manageable.
+        if "pattern" in changes or "match_type" in changes:
+            validate_regex_pattern(changes.get("pattern", rule.pattern), changes.get("match_type", rule.match_type))
         for field, value in changes.items():
             setattr(rule, field, value)
         db.commit()

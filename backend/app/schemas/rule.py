@@ -45,10 +45,10 @@ class RuleBase(BaseModel):
 
 
 class RuleCreate(RuleBase):
-    @model_validator(mode="after")
-    def _regex_pattern_must_compile(self) -> "RuleCreate":
-        validate_regex_pattern(self.pattern, self.match_type)
-        return self
+    # No pattern check here: FastAPI runs body validators on the event loop and
+    # the compile guard spawns a child, so RuleService.create does the check in
+    # the threadpool instead.
+    pass
 
 
 class RuleUpdate(BaseModel):
