@@ -2,10 +2,15 @@
 import csv
 import io
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
+from sqlalchemy import event
 
-from helpers import auth, list_transactions, upload_csv
+from app.database import engine
+from app.main import app
+from helpers import auth, create_category, list_transactions, upload_csv
 
 API = "/api/v1"
 LIST_URL = f"{API}/transactions"
@@ -101,6 +106,49 @@ def test_raw_data_only_on_request(client, make_user):
     assert items[0]["raw_data"]["description"] == "Coffee"
 
 
+def _dereference(schema: dict) -> dict:
+    """Follow a #/components/schemas/<name> reference; inline schemas pass through."""
+    if "$ref" in schema:
+        schema = app.openapi()["components"]["schemas"][schema["$ref"].rsplit("/", 1)[-1]]
+    return schema
+
+
+def _parameter(operation: dict, name: str) -> dict:
+    return next(p for p in operation["parameters"] if p["name"] == name)
+
+
+def test_openapi_documents_raw_data_for_the_list():
+    operation = app.openapi()["paths"][f"{LIST_URL}/"]["get"]
+    response = operation["responses"]["200"]
+    list_schema = _dereference(response["content"]["application/json"]["schema"])
+    item_schema = _dereference(list_schema["properties"]["items"]["items"])
+
+    assert "raw_data" in item_schema["properties"]
+    assert "raw_data" in _parameter(operation, "include_raw")["description"]
+
+
+def test_list_item_carries_the_same_fields_as_the_single_response(client, make_user):
+    # The list is served with response_model_exclude_unset (for raw_data); no
+    # other field, defaulted or nested, may disappear from a list item.
+    _, token = make_user()
+    category = create_category(client, token, "Food")
+    created = client.post(
+        f"{API}/transactions/",
+        headers=auth(token),
+        json={"date": "2026-01-05", "amount": "-12.50", "description": "Coffee", "category_id": category["id"]},
+    )
+    assert created.status_code == 201, created.text
+    upload_csv(client, token, [["2026-01-06", "100.00", "Salary"]])
+    imported = [t for t in list_transactions(client, token) if t["description"] == "Salary"][0]
+    single = client.get(f"{API}/transactions/{imported['id']}", headers=auth(token))
+    assert single.status_code == 200, single.text
+
+    assert {t["id"]: t for t in list_transactions(client, token)} == {
+        created.json()["id"]: created.json(),
+        imported["id"]: single.json(),
+    }
+
+
 def test_export_csv_has_header_and_rows(client, make_user):
     _, token = make_user()
     upload_csv(client, token, [
@@ -167,3 +215,54 @@ def test_export_route_is_not_captured_by_id_route(client, make_user):
 
     assert r.status_code == 200, r.text
     assert r.headers["content-type"].startswith("text/csv")
+
+
+@contextmanager
+def _select_statements() -> Iterator[list[str]]:
+    """SELECT statements the application engine runs inside the block."""
+    statements: list[str] = []
+
+    def _record(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
+
+def test_export_json_loads_categories_eagerly(client, make_user):
+    # Three distinct categories: a lazy load would cost one SELECT per category.
+    _, token = make_user()
+    categories = [create_category(client, token, name) for name in ("Food", "Rent", "Fun")]
+    upload_csv(client, token, [[f"2026-01-0{i}", "-1.00", f"Row {i}"] for i in range(1, 7)])
+    ids = [t["id"] for t in list_transactions(client, token)]
+    for n, category in enumerate(categories):
+        r = client.post(
+            f"{API}/transactions/bulk-categorize",
+            headers=auth(token),
+            json={"transaction_ids": ids[n::3], "category_id": category["id"]},
+        )
+        assert r.status_code == 200, r.text
+
+    # The CSV path never touches the category: the JSON path must not need more queries.
+    with _select_statements() as csv_statements:
+        assert client.get(EXPORT_URL, headers=auth(token)).status_code == 200
+    with _select_statements() as json_statements:
+        assert client.get(EXPORT_URL, headers=auth(token), params={"format": "json"}).status_code == 200
+
+    assert len(json_statements) == len(csv_statements)
+
+
+def test_openapi_documents_the_export_responses():
+    responses = app.openapi()["paths"][EXPORT_URL]["get"]["responses"]
+
+    assert set(responses["200"]["content"]) == {"application/json", "text/csv"}
+    assert responses["200"]["content"]["application/json"]["schema"]["items"] == {
+        "$ref": "#/components/schemas/TransactionResponseWithRaw"
+    }
+    assert responses["413"]["content"]["application/json"]["example"] == {
+        "detail": "Export exceeds the limit of 50000 rows. Narrow the filter."
+    }

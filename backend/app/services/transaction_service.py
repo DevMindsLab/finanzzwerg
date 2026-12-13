@@ -13,7 +13,6 @@ from app.schemas.transaction import (
     BulkCategorize,
     TransactionCategorize,
     TransactionCreate,
-    TransactionListResponse,
     TransactionListResponseWithRaw,
     TransactionManualCreate,
     TransactionResponse,
@@ -100,7 +99,8 @@ class TransactionService:
         transaction_type: str | None = None,
         sort: str = "date:desc",
         include_raw: bool = False,
-    ) -> "TransactionListResponse | TransactionListResponseWithRaw":
+    ) -> TransactionListResponseWithRaw:
+        """The page; raw_data is set on the items only when include_raw is asked for."""
         q = (
             self.get_filtered_query(
                 db,
@@ -120,11 +120,18 @@ class TransactionService:
         total = q.count()
         items = q.order_by(*self._order_clause(sort)).offset((page - 1) * page_size).limit(page_size).all()
 
-        list_model = TransactionListResponseWithRaw if include_raw else TransactionListResponse
-        item_model = TransactionResponseWithRaw if include_raw else TransactionResponse
+        def _item(t: Transaction) -> TransactionResponseWithRaw:
+            # Built from the plain response's dump: every defaulted field of the
+            # plain shape (e.g. the category's transaction_count) stays set.
+            # raw_data is only passed when asked for, so the list route's
+            # response_model_exclude_unset leaves it out otherwise.
+            fields = TransactionResponse.model_validate(t).model_dump()
+            if include_raw:
+                fields["raw_data"] = t.raw_data
+            return TransactionResponseWithRaw(**fields)
 
-        return list_model(
-            items=[item_model.model_validate(t) for t in items],
+        return TransactionListResponseWithRaw(
+            items=[_item(t) for t in items],
             total=total,
             page=page,
             page_size=page_size,
