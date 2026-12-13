@@ -2,260 +2,15 @@ import { useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import toast from "react-hot-toast";
-import { AlertCircle, AlertTriangle, Ban, Copy, KeyRound, Plus } from "lucide-react";
+import { AlertCircle, Ban, Bot, Plus } from "lucide-react";
 import { listTokens, createToken, revokeToken } from "@/api/tokens";
+import { apiError } from "@/api/client";
 import type { ApiToken, ApiTokenCreate, ApiTokenCreated } from "@/types";
-import { formatDate } from "@/lib/utils";
 import Button from "@/components/ui/Button";
 import Modal from "@/components/ui/Modal";
-import Input from "@/components/ui/Input";
-import Badge from "@/components/ui/Badge";
-
-// Autonomy presets → scopes. Only "read" is accepted by the backend in this
-// release; the other two are shown disabled until the backend unlocks them.
-type PresetId = "read" | "propose" | "act";
-
-interface Preset {
-  id: PresetId;
-  labelKey: string;
-  scopes: string[];
-  enabled: boolean;
-}
-
-const PRESETS: Preset[] = [
-  { id: "read",    labelKey: "agents.level_read",    scopes: ["read"], enabled: true },
-  { id: "propose", labelKey: "agents.level_propose", scopes: ["read", "propose"], enabled: false },
-  {
-    id: "act",
-    labelKey: "agents.level_act",
-    scopes: ["read", "write:transactions", "write:rules", "write:categories", "write:budgets", "write:imports"],
-    enabled: false,
-  },
-];
-
-const scopeKey = (scopes: string[]) => [...scopes].sort().join(" ");
-
-/** Exact match of a preset's scope set → its label key, otherwise null. */
-function presetLabelKey(scopes: string[]): string | null {
-  const key = scopeKey(scopes);
-  return PRESETS.find((p) => scopeKey(p.scopes) === key)?.labelKey ?? null;
-}
-
-type TokenStatus = "active" | "revoked" | "expired";
-
-function tokenStatus(token: ApiToken): TokenStatus {
-  if (token.revoked_at) return "revoked";
-  if (token.expires_at && new Date(token.expires_at).getTime() < Date.now()) return "expired";
-  return "active";
-}
-
-function ScopeChips({ scopes }: { scopes: string[] }) {
-  return (
-    <span className="inline-flex flex-wrap gap-1">
-      {scopes.map((scope) => (
-        <code
-          key={scope}
-          className="bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 px-1.5 py-0.5 rounded text-xs"
-        >
-          {scope}
-        </code>
-      ))}
-    </span>
-  );
-}
-
-// ── Create form ───────────────────────────────────────────────────────────────
-
-interface CreateFormState {
-  name: string;
-  preset: PresetId;
-  lifetime: string;
-  password: string;
-}
-
-/** Parses the optional lifetime: empty → null, otherwise an integer 1..3650 or null if invalid. */
-function parseLifetime(raw: string): { days: number | null; invalid: boolean } {
-  const trimmed = raw.trim();
-  if (trimmed === "") return { days: null, invalid: false };
-  const days = Number(trimmed);
-  const invalid = !Number.isInteger(days) || days < 1 || days > 3650;
-  return { days: invalid ? null : days, invalid };
-}
-
-function TokenCreateForm({
-  loading,
-  error,
-  onSubmit,
-}: {
-  loading: boolean;
-  error: string | null;
-  onSubmit: (payload: ApiTokenCreate) => void;
-}) {
-  const { t } = useTranslation();
-  const [form, setForm] = useState<CreateFormState>({ name: "", preset: "read", lifetime: "", password: "" });
-
-  const selected = PRESETS.find((p) => p.id === form.preset) ?? PRESETS[0];
-  const lifetime = parseLifetime(form.lifetime);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (lifetime.invalid || form.password === "") return;
-    onSubmit({
-      name: form.name.trim(),
-      scopes: selected.scopes,
-      expires_in_days: lifetime.days,
-      password: form.password,
-    });
-    // The password is handed over once and leaves the form state immediately; on a
-    // server-side error it has to be typed again instead of lingering in the field.
-    setForm((f) => ({ ...f, password: "" }));
-  };
-
-  return (
-    <form onSubmit={handleSubmit} className="space-y-4">
-      <Input
-        label={t("agents.label_name")}
-        value={form.name}
-        onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-        placeholder={t("agents.name_hint")}
-        maxLength={100}
-        required
-        autoFocus
-      />
-
-      <fieldset className="space-y-2">
-        <legend className="text-sm font-medium text-slate-700 dark:text-slate-300">{t("agents.label_level")}</legend>
-        {PRESETS.map((preset) => {
-          const checked = form.preset === preset.id;
-          return (
-            <label
-              key={preset.id}
-              className={`flex items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors ${
-                checked
-                  ? "border-brand-500 bg-brand-50 dark:bg-brand-950/40"
-                  : "border-slate-300 bg-white dark:border-slate-600 dark:bg-slate-800"
-              } ${preset.enabled ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
-            >
-              <input
-                type="radio"
-                name="token-preset"
-                value={preset.id}
-                checked={checked}
-                disabled={!preset.enabled}
-                onChange={() => setForm((f) => ({ ...f, preset: preset.id }))}
-                className="mt-0.5 text-brand-600 focus:ring-brand-500"
-              />
-              <span className="flex-1 min-w-0">
-                <span className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-800 dark:text-slate-200">
-                  {t(preset.labelKey)}
-                  {!preset.enabled && (
-                    <span className="text-xs font-normal text-amber-600 dark:text-amber-400">
-                      {t("agents.level_locked")}
-                    </span>
-                  )}
-                </span>
-                <span className="block text-xs text-slate-500 dark:text-slate-400">{t(`${preset.labelKey}_desc`)}</span>
-                {!preset.enabled && (
-                  <span className="mt-1.5 block">
-                    <ScopeChips scopes={preset.scopes} />
-                  </span>
-                )}
-              </span>
-            </label>
-          );
-        })}
-      </fieldset>
-
-      <div className="flex flex-col gap-1">
-        <span className="text-sm font-medium text-slate-700 dark:text-slate-300">{t("agents.label_scopes")}</span>
-        <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2">
-          <ScopeChips scopes={selected.scopes} />
-        </div>
-        <p className="text-xs text-slate-500 dark:text-slate-400">{t("agents.scopes_hint")}</p>
-      </div>
-
-      <Input
-        label={t("agents.label_lifetime")}
-        type="number"
-        min={1}
-        max={3650}
-        step={1}
-        value={form.lifetime}
-        onChange={(e) => setForm((f) => ({ ...f, lifetime: e.target.value }))}
-        hint={t("agents.lifetime_hint")}
-        error={lifetime.invalid ? t("agents.lifetime_invalid") : undefined}
-      />
-
-      <Input
-        label={t("agents.label_password")}
-        type="password"
-        value={form.password}
-        onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
-        autoComplete="current-password"
-        hint={t("agents.password_hint")}
-        required
-      />
-
-      {error && (
-        <p className="text-sm text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
-          {error}
-        </p>
-      )}
-
-      <div className="flex justify-end pt-2">
-        <Button type="submit" loading={loading} disabled={lifetime.invalid}>
-          {t("agents.create")}
-        </Button>
-      </div>
-    </form>
-  );
-}
-
-// ── Reveal modal ──────────────────────────────────────────────────────────────
-
-function TokenRevealModal({ created, onClose }: { created: ApiTokenCreated; onClose: () => void }) {
-  const { t } = useTranslation();
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(created.token);
-      toast.success(t("agents.copied"));
-    } catch {
-      toast.error(t("agents.copy_failed"));
-    }
-  };
-
-  return (
-    <Modal
-      isOpen
-      onClose={onClose}
-      title={t("agents.created_title")}
-      footer={
-        <>
-          <Button variant="secondary" icon={<Copy className="w-4 h-4" />} onClick={copy}>
-            {t("agents.copy")}
-          </Button>
-          <Button onClick={onClose}>{t("common.close")}</Button>
-        </>
-      }
-    >
-      <div className="space-y-4">
-        <p className="text-sm text-slate-600 dark:text-slate-400">
-          {t("agents.created_intro", { name: created.name })}
-        </p>
-        <code className="block font-mono text-sm bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-3 text-slate-800 dark:text-slate-200 break-all select-all">
-          {created.token}
-        </code>
-        <div className="flex items-start gap-2 text-sm text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <p>{t("agents.secret_warning")}</p>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-// ── Page ──────────────────────────────────────────────────────────────────────
+import TokenCard from "@/components/agents/TokenCard";
+import TokenCreateForm from "@/components/agents/TokenCreateForm";
+import TokenRevealModal from "@/components/agents/TokenRevealModal";
 
 export default function AgentsPage() {
   const { t } = useTranslation();
@@ -310,7 +65,7 @@ export default function AgentsPage() {
       closeCreate();
       setCreated(data);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const { message } = apiError(err);
       // The dialog may have been closed while the request was running. Its error
       // would never be seen and would linger until the next open, so it is
       // reported as a toast instead.
@@ -333,112 +88,47 @@ export default function AgentsPage() {
   // Drop the secret.
   const closeReveal = () => setCreated(null);
 
-  const statusLabels: Record<TokenStatus, string> = {
-    active:  t("agents.status_active"),
-    revoked: t("agents.status_revoked"),
-    expired: t("agents.status_expired"),
-  };
-
-  const statusBadgeVariant: Record<TokenStatus, "success" | "default" | "warning"> = {
-    active:  "success",
-    revoked: "default",
-    expired: "warning",
-  };
-
   return (
-    <div className="space-y-6">
+    <div className="space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{t("agents.title")}</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            {t("agents.subtitle")}
-          </p>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{t("agents.subtitle")}</p>
         </div>
         <Button icon={<Plus className="w-4 h-4" />} onClick={openCreate} disabled={creating}>
-          {t("agents.new_token")}
+          {t("agents.new_agent")}
         </Button>
       </div>
 
       <p className="text-sm text-slate-500 dark:text-slate-400">{t("agents.intro")}</p>
 
-      <div className="card overflow-hidden">
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold text-slate-900 dark:text-white">{t("agents.agents_title")}</h2>
         {isLoading ? (
-          <div className="flex items-center justify-center h-40">
-            <div className="animate-spin w-7 h-7 border-2 border-brand-600 border-t-transparent rounded-full" />
+          <div className="card">
+            <div className="flex items-center justify-center h-40">
+              <div className="animate-spin w-7 h-7 border-2 border-brand-600 border-t-transparent rounded-full" />
+            </div>
           </div>
         ) : error ? (
-          <div className="flex items-center gap-3 text-rose-600 p-6">
+          <div className="card flex items-center gap-3 text-rose-600 p-6">
             <AlertCircle className="w-5 h-5 shrink-0" />
             <p>{t("agents.load_error")}</p>
           </div>
         ) : tokens.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-40 gap-2 text-slate-400">
-            <KeyRound className="w-10 h-10 opacity-40" />
-            <p className="text-sm">{t("agents.no_tokens")}</p>
-            <p className="text-xs">{t("agents.no_tokens_hint")}</p>
+          <div className="card flex flex-col items-center justify-center h-40 gap-2 text-slate-400">
+            <Bot className="w-10 h-10 opacity-40" />
+            <p className="text-sm">{t("agents.no_agents")}</p>
+            <p className="text-xs">{t("agents.no_agents_hint")}</p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="border-b border-slate-100 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
-                <tr>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_name")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_prefix")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_level")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_created")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_last_used")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_expires")}</th>
-                  <th className="text-left px-6 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{t("agents.col_status")}</th>
-                  <th className="px-6 py-3" />
-                </tr>
-              </thead>
-              <tbody>
-                {tokens.map((token) => {
-                  const status = tokenStatus(token);
-                  const presetKey = presetLabelKey(token.scopes);
-                  return (
-                    <tr key={token.id} className="border-b border-slate-50 dark:border-slate-700/50 last:border-0 hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors">
-                      <td className="px-6 py-3 font-medium text-slate-800 dark:text-slate-200">{token.name}</td>
-                      <td className="px-6 py-3">
-                        <code className="bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 px-2 py-0.5 rounded text-xs">
-                          {token.prefix}
-                        </code>
-                      </td>
-                      <td className="px-6 py-3 text-slate-600 dark:text-slate-400">
-                        {presetKey ? t(presetKey) : <ScopeChips scopes={token.scopes} />}
-                      </td>
-                      <td className="px-6 py-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">{formatDate(token.created_at)}</td>
-                      <td className="px-6 py-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        {token.last_used_at ? formatDate(token.last_used_at) : t("agents.never")}
-                      </td>
-                      <td className="px-6 py-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        {token.expires_at ? formatDate(token.expires_at) : "--"}
-                      </td>
-                      <td className="px-6 py-3">
-                        <Badge variant={statusBadgeVariant[status]}>{statusLabels[status]}</Badge>
-                      </td>
-                      <td className="px-6 py-3">
-                        {status !== "revoked" && (
-                          <div className="flex justify-end">
-                            <button
-                              onClick={() => setRevokeTarget(token)}
-                              disabled={revokeMutation.isPending}
-                              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                            >
-                              <Ban className="w-3.5 h-3.5" />
-                              {t("agents.revoke")}
-                            </button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="grid gap-4 xl:grid-cols-2">
+            {tokens.map((token) => (
+              <TokenCard key={token.id} token={token} onRevoke={setRevokeTarget} />
+            ))}
           </div>
         )}
-      </div>
+      </section>
 
       <Modal
         isOpen={showCreate}

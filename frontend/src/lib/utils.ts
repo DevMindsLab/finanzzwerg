@@ -22,6 +22,17 @@ export function formatDate(iso: string): string {
   }).format(new Date(iso));
 }
 
+/** Format ISO date time to a short readable date with the time of day. */
+export function formatDateTime(iso: string): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(iso));
+}
+
 /** Return a Tailwind text color class for positive/negative amounts. */
 export function amountColor(amount: string | number): string {
   const num = typeof amount === "string" ? parseFloat(amount) : amount;
