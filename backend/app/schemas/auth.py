@@ -25,7 +25,7 @@ class UserLogin(BaseModel):
 
 
 class UserProfileUpdate(BaseModel):
-    email: str | None = None
+    email: EmailStr | None = Field(None, max_length=255)
     current_password: str | None = None
     new_password: str | None = Field(None, min_length=8)
 
