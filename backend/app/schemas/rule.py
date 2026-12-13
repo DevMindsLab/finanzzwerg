@@ -1,10 +1,15 @@
 from datetime import datetime
+from typing import Literal
 
 import regex
 from pydantic import BaseModel, Field, model_validator
 
 from app.models.rule import MatchType
 from app.schemas.category import CategoryResponse
+
+# Which transactions the rules are applied to after a rule write or on POST /rules/apply:
+# "inbox" only touches uncategorized transactions, "all" re-applies to every transaction.
+ApplyMode = Literal["inbox", "all"]
 
 
 def validate_regex_pattern(pattern: str, match_type: MatchType) -> None:
