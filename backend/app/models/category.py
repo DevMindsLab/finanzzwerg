@@ -24,11 +24,14 @@ class Category(Base):
         DateTime(timezone=True), server_default=func.now()
     )
 
+    # Both FKs carry ON DELETE at the database level (see migrations 001/004);
+    # passive_deletes lets the database do the work instead of the ORM NULLing
+    # the child rows, which fails for the NOT NULL rules.category_id.
     transactions: Mapped[list["Transaction"]] = relationship(  # noqa: F821
-        "Transaction", back_populates="category"
+        "Transaction", back_populates="category", passive_deletes=True
     )
     rules: Mapped[list["Rule"]] = relationship(  # noqa: F821
-        "Rule", back_populates="category"
+        "Rule", back_populates="category", passive_deletes=True
     )
 
     def __repr__(self) -> str:

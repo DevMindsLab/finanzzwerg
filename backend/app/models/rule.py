@@ -29,7 +29,7 @@ class Rule(Base):
         nullable=False,
     )
     category_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("categories.id"), nullable=False, index=True
+        Integer, ForeignKey("categories.id", ondelete="CASCADE"), nullable=False, index=True
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     # Higher priority rules are applied first
@@ -41,8 +41,10 @@ class Rule(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
+    # passive_deletes: the FK's ON DELETE CASCADE removes the rule when its
+    # category goes; without it the ORM would try to NULL the NOT NULL column.
     category: Mapped["Category"] = relationship(  # noqa: F821
-        "Category", back_populates="rules"
+        "Category", back_populates="rules", passive_deletes=True
     )
 
     def __repr__(self) -> str:

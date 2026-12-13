@@ -26,10 +26,10 @@ class Transaction(Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     description: Mapped[str] = mapped_column(String(500), nullable=False)
     category_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("categories.id"), nullable=True, index=True
+        Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True
     )
     import_job_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("import_jobs.id"), nullable=True, index=True
+        Integer, ForeignKey("import_jobs.id", ondelete="SET NULL"), nullable=True, index=True
     )
     status: Mapped[TransactionStatus] = mapped_column(
         Enum(TransactionStatus, name="transactionstatus", values_callable=lambda x: [e.value for e in x]),
@@ -48,10 +48,10 @@ class Transaction(Base):
     )
 
     category: Mapped["Category | None"] = relationship(  # noqa: F821
-        "Category", back_populates="transactions"
+        "Category", back_populates="transactions", passive_deletes=True
     )
     import_job: Mapped["ImportJob | None"] = relationship(  # noqa: F821
-        "ImportJob", back_populates="transactions"
+        "ImportJob", back_populates="transactions", passive_deletes=True
     )
 
     def __repr__(self) -> str:
