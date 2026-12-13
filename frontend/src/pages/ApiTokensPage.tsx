@@ -263,6 +263,8 @@ export default function ApiTokensPage() {
   const [showCreate, setShowCreate] = useState(false);
   // The secret lives only in this component state and is dropped when the reveal modal closes.
   const [created, setCreated] = useState<ApiTokenCreated | null>(null);
+  // The token the revoke dialog is about; null while it is closed.
+  const [revokeTarget, setRevokeTarget] = useState<ApiToken | null>(null);
 
   const { data: tokens = [], isLoading, error } = useQuery({
     queryKey: ["tokens"],
@@ -322,7 +324,9 @@ export default function ApiTokensPage() {
 
   const revokeMutation = useMutation({
     mutationFn: revokeToken,
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["tokens"] }); toast.success(t("apiTokens.revoked")); },
+    // The dialog closes once the revoke went through; after an error the token is
+    // still listed, and the dialog stays so the user can retry or cancel.
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["tokens"] }); toast.success(t("apiTokens.revoked")); setRevokeTarget(null); },
     onError: (err: Error) => toast.error(err.message),
   });
 
@@ -417,11 +421,7 @@ export default function ApiTokensPage() {
                         {status !== "revoked" && (
                           <div className="flex justify-end">
                             <button
-                              onClick={() => {
-                                if (confirm(t("apiTokens.revoke_confirm", { name: token.name }))) {
-                                  revokeMutation.mutate(token.id);
-                                }
-                              }}
+                              onClick={() => setRevokeTarget(token)}
                               disabled={revokeMutation.isPending}
                               className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                             >
@@ -456,6 +456,32 @@ export default function ApiTokensPage() {
       </Modal>
 
       {created && <TokenRevealModal created={created} onClose={closeReveal} />}
+
+      <Modal
+        isOpen={revokeTarget !== null}
+        onClose={() => { if (!revokeMutation.isPending) setRevokeTarget(null); }}
+        title={t("apiTokens.revoke_confirm_title")}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRevokeTarget(null)} disabled={revokeMutation.isPending}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              icon={<Ban className="w-4 h-4" />}
+              loading={revokeMutation.isPending}
+              onClick={() => { if (revokeTarget) revokeMutation.mutate(revokeTarget.id); }}
+            >
+              {t("apiTokens.revoke")}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-slate-600 dark:text-slate-400">
+          {revokeTarget ? t("apiTokens.revoke_confirm", { name: revokeTarget.name }) : ""}
+        </p>
+      </Modal>
     </div>
   );
 }

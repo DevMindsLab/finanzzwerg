@@ -154,15 +154,47 @@ def test_manual_amount_below_every_precision_is_refused_as_zero(client, make_use
     assert list_transactions(client, token) == []
 
 
-def test_update_amount_below_every_precision_is_stored_as_zero(client, make_user):
-    # PATCH allows zero (unchanged rule); the point is that it is no 500.
+def test_update_amount_below_every_precision_is_refused_as_zero(client, make_user):
+    # 1E-1000027 slips past decimal_places; it is 0.00 at two decimals, and PATCH
+    # refuses zero exactly like the create path, on the stored value.
     _, token = make_user()
     created = client.post(URL, headers=auth(token), json=_payload()).json()
 
     r = client.patch(f"{URL}{created['id']}", headers=auth(token), json={"amount": "1E-1000027"})
 
-    assert r.status_code == 200, r.text
-    assert r.json()["amount"] == "0.00"
+    assert r.status_code == 422, r.text
+    assert "Amount must not be zero." in r.text
+    assert client.get(f"{URL}{created['id']}", headers=auth(token)).json() == created
+
+
+def test_update_refuses_zero_amount_like_the_create_path(client, make_user):
+    _, token = make_user()
+    created = client.post(URL, headers=auth(token), json=_payload()).json()
+
+    r = client.patch(f"{URL}{created['id']}", headers=auth(token), json={"amount": "0.00"})
+
+    assert r.status_code == 422, r.text
+    assert "Amount must not be zero." in r.text
+    assert client.get(f"{URL}{created['id']}", headers=auth(token)).json() == created
+
+
+@pytest.mark.parametrize(
+    "amount",
+    ["0.001", "0.005", "-0.005", "5E-3", "2.5E-2"],
+    ids=["thousandth", "half-a-cent", "negative-half-a-cent", "half-a-cent-exponent", "two-and-a-half-cents"],
+)
+def test_update_refuses_more_than_two_decimal_places_before_any_rounding(client, make_user, amount):
+    # 0.005 never reaches the rounding, whatever its notation: the two-decimal
+    # rule of the column refuses it first, like the create path does. (Only an
+    # exponent of 1E-1000027 or more slips past that rule; see the test above.)
+    _, token = make_user()
+    created = client.post(URL, headers=auth(token), json=_payload()).json()
+
+    r = client.patch(f"{URL}{created['id']}", headers=auth(token), json={"amount": amount})
+
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"][0]["type"] == "decimal_max_places"
+    assert client.get(f"{URL}{created['id']}", headers=auth(token)).json() == created
 
 
 @pytest.mark.parametrize("amount", ["1E+30", "1E+1000000", 10000000000.0, "9999999999.9999999999999999999"])
@@ -175,3 +207,57 @@ def test_update_amount_above_the_column_limit_is_422(client, make_user, amount):
     assert r.status_code == 422, r.text
     assert "Amount must be below 9999999999.99." in r.text
     assert client.get(f"{URL}{created['id']}", headers=auth(token)).json() == created
+
+
+@pytest.mark.parametrize(
+    "field, value, csv_row",
+    [
+        pytest.param("description", "Tea", ["2026-01-05", "-12.50", "Tea"], id="description"),
+        pytest.param("amount", "-13.00", ["2026-01-05", "-13.00", "Coffee"], id="amount"),
+        # A JSON number carries no trailing zeros: the hash is made of the quantised stored amount.
+        pytest.param("amount", 100, ["2026-01-05", "100.00", "Coffee"], id="amount-as-json-number"),
+        pytest.param("date", "2026-02-05", ["2026-02-05", "-12.50", "Coffee"], id="date"),
+    ],
+)
+def test_edited_manual_transaction_counts_as_duplicate_of_its_edited_row(client, make_user, field, value, csv_row):
+    # The hash follows the edit of date, amount or description, so a later import
+    # of the row as it reads now is skipped.
+    _, token = make_user()
+    created = client.post(URL, headers=auth(token), json=_payload()).json()
+
+    edited = client.patch(f"{URL}{created['id']}", headers=auth(token), json={field: value})
+    assert edited.status_code == 200, edited.text
+    job = upload_csv(client, token, [csv_row])
+
+    assert job["status"] == "completed"
+    assert job["duplicate_rows"] == 1
+    assert job["processed_rows"] == 0
+    assert [t["id"] for t in list_transactions(client, token)] == [created["id"]]
+
+
+def test_edited_manual_transaction_no_longer_matches_its_original_row(client, make_user):
+    _, token = make_user()
+    created = client.post(URL, headers=auth(token), json=_payload()).json()
+
+    assert client.patch(f"{URL}{created['id']}", headers=auth(token), json={"description": "Tea"}).status_code == 200
+    job = upload_csv(client, token, [["2026-01-05", "-12.50", "Coffee"]])
+
+    assert job["status"] == "completed"
+    assert job["duplicate_rows"] == 0
+    assert job["processed_rows"] == 1
+    assert sorted(t["description"] for t in list_transactions(client, token)) == ["Coffee", "Tea"]
+
+
+def test_edited_imported_transaction_keeps_its_hash_for_the_next_import(client, make_user):
+    # Whatever is edited on an imported row, a re-import of the same file still skips it.
+    _, token = make_user()
+    upload_csv(client, token, [["2026-01-05", "-12.50", "Coffee"]])
+    txn_id = list_transactions(client, token)[0]["id"]
+
+    assert client.patch(f"{URL}{txn_id}", headers=auth(token), json={"description": "Tea"}).status_code == 200
+    job = upload_csv(client, token, [["2026-01-05", "-12.50", "Coffee"]])
+
+    assert job["status"] == "completed"
+    assert job["duplicate_rows"] == 1
+    assert job["processed_rows"] == 0
+    assert [t["description"] for t in list_transactions(client, token)] == ["Tea"]

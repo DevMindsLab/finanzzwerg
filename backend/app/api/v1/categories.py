@@ -9,7 +9,12 @@ from app.services.category_service import category_service
 router = APIRouter()
 
 
-@router.get("/", response_model=list[CategoryResponse])
+@router.get(
+    "/",
+    response_model=list[CategoryResponse],
+    summary="List the user's categories",
+    operation_id="categories_list",
+)
 def list_categories(db: Session = DB, current_user: User = CurrentUser):
     categories = category_service.get_all(db, current_user.id)
     result = []
@@ -20,7 +25,13 @@ def list_categories(db: Session = DB, current_user: User = CurrentUser):
     return result
 
 
-@router.post("/", response_model=CategoryResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/",
+    response_model=CategoryResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a category",
+    operation_id="categories_create",
+)
 def create_category(data: CategoryCreate, db: Session = DB, current_user: User = CurrentUser):
     if category_service.get_by_name(db, data.name, current_user.id):
         raise HTTPException(
@@ -30,7 +41,12 @@ def create_category(data: CategoryCreate, db: Session = DB, current_user: User =
     return category_service.create(db, data, current_user.id)
 
 
-@router.get("/{category_id}", response_model=CategoryResponse)
+@router.get(
+    "/{category_id}",
+    response_model=CategoryResponse,
+    summary="Get one category",
+    operation_id="categories_get",
+)
 def get_category(category_id: int, db: Session = DB, current_user: User = CurrentUser):
     cat = category_service.get_by_id(db, category_id, current_user.id)
     if not cat:
@@ -40,7 +56,12 @@ def get_category(category_id: int, db: Session = DB, current_user: User = Curren
     return response
 
 
-@router.patch("/{category_id}", response_model=CategoryResponse)
+@router.patch(
+    "/{category_id}",
+    response_model=CategoryResponse,
+    summary="Update a category",
+    operation_id="categories_update",
+)
 def update_category(category_id: int, data: CategoryUpdate, db: Session = DB, current_user: User = CurrentUser):
     if data.name:
         existing = category_service.get_by_name(db, data.name, current_user.id)
@@ -55,7 +76,12 @@ def update_category(category_id: int, data: CategoryUpdate, db: Session = DB, cu
     return cat
 
 
-@router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{category_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a category",
+    operation_id="categories_delete",
+)
 def delete_category(category_id: int, db: Session = DB, current_user: User = CurrentUser):
     cat = category_service.get_by_id(db, category_id, current_user.id)
     if not cat:

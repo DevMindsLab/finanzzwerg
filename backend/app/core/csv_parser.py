@@ -29,6 +29,7 @@ class ParsedTransaction:
     description: str
     raw_data: dict[str, Any]
     hash: str
+    row: int  # the row's number in the file, as the parser's error messages use it
 
 
 @dataclass
@@ -205,6 +206,7 @@ def parse_csv(content: bytes, profile: CSVProfile) -> ParseResult:
                 description=description,
                 raw_data=raw_data,
                 hash=txn_hash,
+                row=row_num,
             )
         )
 

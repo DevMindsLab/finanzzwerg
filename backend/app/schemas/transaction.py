@@ -51,6 +51,10 @@ class TransactionCreate(TransactionBase):
     raw_data: dict | None = None
     hash: str | None = None
 
+    # The import builds these from CSV rows: an amount the column cannot hold is
+    # refused here, so the import can skip that row instead of failing whole.
+    _check_amount = field_validator("amount")(_amount_fits_column)
+
 
 class TransactionUpdate(BaseModel):
     date: Date | None = None
@@ -62,6 +66,14 @@ class TransactionUpdate(BaseModel):
     # category_id is nullable: null unlinks the transaction from its category.
     _required_fields = reject_nulls("date", "amount", "description", "status")
     _check_amount = field_validator("amount")(_amount_fits_column)
+
+    @model_validator(mode="after")
+    def _refuse_zero_amount(self) -> "TransactionUpdate":
+        # The same rule as the manual create path, on the stored value: the amount
+        # validator above has quantised it by now.
+        if self.amount is not None and self.amount == 0:
+            raise ValueError("Amount must not be zero.")
+        return self
 
 
 class TransactionCategorize(BaseModel):
@@ -111,6 +123,18 @@ class TransactionListResponseWithRaw(BaseModel):
     page: int
     page_size: int
     pages: int
+
+
+class InboxCountResult(BaseModel):
+    """GET /transactions/inbox/count: how many transactions wait in the inbox."""
+
+    count: int
+
+
+class BulkCategorizeResult(BaseModel):
+    """POST /transactions/bulk-categorize: how many transactions were updated."""
+
+    updated: int
 
 
 class TransactionManualCreate(TransactionBase):

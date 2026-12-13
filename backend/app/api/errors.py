@@ -45,14 +45,54 @@ def _as_text(value):
     return value
 
 
+# Field names whose rejected value must never be echoed back in a 422: a client
+# that sends a wrong request would otherwise get its own secret in the response
+# body, where proxies, logs and browser devtools keep a copy of it. Matched as
+# a suffix, so new_password and access_token are covered like password and token.
+SECRET_FIELDS = ("password", "secret", "token", "token_hash")
+
+
+def _is_secret(name) -> bool:
+    return isinstance(name, str) and name.endswith(SECRET_FIELDS)
+
+
+def _without_secrets(value):
+    """A copy of an echoed body without its secret fields, at any depth."""
+    if isinstance(value, dict):
+        return {key: _without_secrets(item) for key, item in value.items() if not _is_secret(key)}
+    if isinstance(value, (list, tuple)):
+        return [_without_secrets(item) for item in value]
+    return value
+
+
+def _redacted(errors) -> list[dict]:
+    """pydantic's error entries with the input of a secret field left out.
+
+    An entry whose `loc` ends in a secret field loses its `input`: that is the
+    secret itself. Every other entry keeps its input as it was, except for the
+    secret keys of a body it echoes as a whole (a missing field, a body that is
+    not an object). Nothing else is touched.
+    """
+    redacted = []
+    for error in errors:
+        loc = error.get("loc") or ()
+        if loc and _is_secret(loc[-1]):
+            error = {key: item for key, item in error.items() if key != "input"}
+        elif isinstance(error.get("input"), (dict, list, tuple)):
+            error = {**error, "input": _without_secrets(error["input"])}
+        redacted.append(error)
+    return redacted
+
+
 async def validation_error_response(request: Request, exc: RequestValidationError) -> JSONResponse:
-    """422 in FastAPI's usual shape, with the rejected input made writable.
+    """422 in FastAPI's usual shape, with the rejected input made writable and secrets left out.
 
     FastAPI's default handler echoes the rejected input as it arrived. A JSON
     literal such as 1e400 or NaN arrives as a float Python's JSON encoder may
-    not write, so the 422 itself crashed into a 500.
+    not write, so the 422 itself crashed into a 500. A rejected password would
+    be echoed just the same, so it is dropped here.
     """
-    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(_as_text(exc.errors()))})
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(_as_text(_redacted(exc.errors())))})
 
 
 def request_id_from(request: Request) -> str:

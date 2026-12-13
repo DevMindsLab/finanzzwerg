@@ -19,7 +19,13 @@ def hash_password(plain: str) -> str:
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
+    """False for a wrong password, and for one bcrypt cannot check (a NUL byte, more than 72 bytes)."""
+    try:
+        return pwd_context.verify(plain, hashed)
+    except ValueError:
+        # passlib's PasswordValueError / PasswordSizeError: nothing was compared,
+        # so the password is simply not the right one.
+        return False
 
 
 def create_access_token(user_id: int) -> str:

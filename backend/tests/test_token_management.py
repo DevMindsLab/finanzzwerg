@@ -4,8 +4,10 @@ import re
 from datetime import datetime
 
 import pytest
+from sqlalchemy import event
 
-from app.database import SessionLocal
+from app.api.deps import USER_SCOPES, AuthContext
+from app.database import SessionLocal, engine
 from app.models import ApiToken, AuditLog, User
 from app.services.audit_service import audit_service
 from app.services.auth_service import auth_service
@@ -33,6 +35,24 @@ def db():
         yield session
     finally:
         session.close()
+
+
+@pytest.fixture
+def before_revoke_write():
+    """Queue a hook that runs right before the first UPDATE of api_tokens reaches the database.
+
+    That is the moment after the route has read the token row, so a hook can do
+    what a concurrent request does meanwhile, on its own connection.
+    """
+    hooks = []
+
+    def intercept(conn, cursor, statement, parameters, context, executemany):
+        if hooks and statement.lstrip().upper().startswith("UPDATE API_TOKENS"):
+            hooks.pop(0)()
+
+    event.listen(engine, "before_cursor_execute", intercept)
+    yield hooks.append
+    event.remove(engine, "before_cursor_execute", intercept)
 
 
 def payload(**overrides) -> dict:
@@ -197,6 +217,59 @@ def test_create_with_invalid_expiry_is_422(client, make_user, db, days):
     assert db.query(ApiToken).count() == 0
 
 
+@pytest.mark.parametrize("days", ["5", 5.0, True], ids=["string", "float", "bool"])
+def test_create_refuses_an_expiry_that_is_not_an_integer(client, make_user, db, days):
+    # Nothing is coerced: a client sends an integer or leaves the field out.
+    _, jwt = make_user()
+
+    response = create(client, jwt, expires_in_days=days)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "expires_in_days"]
+    assert db.query(ApiToken).count() == 0
+
+
+def test_create_accepts_an_integer_expiry(client, make_user):
+    _, jwt = make_user()
+
+    response = create(client, jwt, expires_in_days=5)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["expires_at"] is not None
+
+
+def test_create_strips_the_token_name(client, make_user):
+    _, jwt = make_user()
+
+    response = create(client, jwt, name="  cli  ")
+
+    assert response.status_code == 201, response.text
+    assert response.json()["name"] == "cli"
+
+
+def test_create_refuses_a_blank_token_name(client, make_user, db):
+    _, jwt = make_user()
+
+    response = create(client, jwt, name="   ")
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "name"]
+    assert db.query(ApiToken).count() == 0
+
+
+def test_create_refuses_more_than_twenty_scopes(client, make_user, db):
+    _, jwt = make_user()
+
+    accepted = create(client, jwt, scopes=["read"] * 20)
+    refused = create(client, jwt, scopes=["read"] * 21)
+
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["scopes"] == ["read"]
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"][0]["loc"] == ["body", "scopes"]
+    assert db.query(ApiToken).count() == 1
+
+
 def test_create_writes_an_audit_entry(client, make_user, db):
     email, jwt = make_user()
 
@@ -232,6 +305,39 @@ def test_revoke_writes_an_audit_entry(client, make_user, db):
     assert revoke_entry.before == {"name": "cli", "scopes": ["read"], "expires_at": None}
     assert revoke_entry.after is None
     assert revoke_entry.request_id == "req-12345678"
+
+
+def test_second_revoke_writes_no_second_audit_entry(client, make_user, db):
+    _, jwt = make_user()
+    created = create(client, jwt, name="cli").json()
+
+    assert client.delete(f"{API}/tokens/{created['id']}", headers=auth(jwt)).status_code == 204
+    assert client.delete(f"{API}/tokens/{created['id']}", headers=auth(jwt)).status_code == 204
+
+    assert [entry.action for entry in db.query(AuditLog).order_by(AuditLog.id).all()] == ["token.create", "token.revoke"]
+
+
+def test_concurrent_revokes_write_one_audit_entry(client, make_user, db, before_revoke_write):
+    """Two requests that both saw the token active: only the one whose write revoked it audits."""
+    _, jwt = make_user()
+    created = create(client, jwt, name="cli").json()
+
+    def the_other_request_gets_there_first():
+        with SessionLocal() as other:  # the second DELETE /tokens/<id> runs on its own connection
+            user = other.query(User).one()
+            ctx = AuthContext(user=user, actor="user", token_id=None, scopes=USER_SCOPES)
+            token_service.revoke(other, created["id"], user.id)
+            audit_service.record(other, ctx, "token.revoke", "token", created["id"], None, None, "other-request")
+            other.commit()
+
+    before_revoke_write(the_other_request_gets_there_first)
+
+    response = client.delete(f"{API}/tokens/{created['id']}", headers=auth(jwt))
+
+    assert response.status_code == 204, response.text
+    entries = db.query(AuditLog).filter(AuditLog.action == "token.revoke").all()
+    assert [entry.request_id for entry in entries] == ["other-request"]
+    assert tokens(client, jwt)[0]["revoked_at"] is not None
 
 
 def test_token_and_audit_are_written_together(client, make_user, db, monkeypatch):

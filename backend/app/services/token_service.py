@@ -132,5 +132,25 @@ class TokenService:
                 db.commit()
         return True
 
+    def revoke_if_active(self, db: Session, token_id: int, user_id: int, commit: bool = True) -> bool:
+        """Revoke the token with one conditional UPDATE. True only when this call revoked it.
+
+        Two requests can both read the token as active. The `WHERE revoked_at IS
+        NULL` lets only the first UPDATE change the row; the second gets zero
+        rows, so False tells it that it revoked nothing and must not audit a
+        second time. False also for a token the user does not own, or one that
+        was revoked before. With `commit=False` the change stays in the caller's
+        transaction (as with `create`), to be committed with its audit entry.
+        """
+        statement = (
+            update(ApiToken.__table__)
+            .where(ApiToken.id == token_id, ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None))
+            .values(revoked_at=datetime.now(timezone.utc))
+        )
+        revoked = db.execute(statement).rowcount == 1
+        if commit:
+            db.commit()
+        return revoked
+
 
 token_service = TokenService()
