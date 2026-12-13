@@ -1,11 +1,12 @@
 """Agent tokens: read access within their scopes, never the user-only routes."""
 import pytest
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, routing
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
 from sqlalchemy import update
 
 from app.api.deps import USER_SCOPES, get_auth_context
+from app.api.scopes import scope_guard
 from app.database import SessionLocal
 from app.main import app
 from app.models import ApiToken
@@ -269,3 +270,55 @@ def test_health_and_openapi_stay_public(client, make_user):
     for path in ("/health", "/api/openapi.json", "/api/docs"):
         assert client.get(path).status_code == 200
         assert client.get(path, headers=auth("fzw_" + "x" * 40)).status_code == 200
+
+# ── The route table as a whole ───────────────────────────────────────────────
+
+# Everything that may answer without a credential. Docs endpoints are read from
+# the app so a moved docs URL does not have to be fixed here twice.
+PUBLIC = {
+    ("GET", "/health"),
+    ("POST", f"{API}/auth/login"),
+    ("POST", f"{API}/auth/register"),
+    *(("GET", url) for url in (app.openapi_url, app.docs_url, app.redoc_url, app.swagger_ui_oauth2_redirect_url)),
+}
+GUARDS = {get_auth_context, scope_guard}
+HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+
+def _operations() -> list[tuple[str, str, object]]:
+    """(method, path, dependant) for every operation the app serves: own routes, included routers, schema-less ones."""
+    operations = []
+    for context in routing.iter_route_contexts(app.routes):
+        dependant = getattr(context, "dependant", None)
+        operations.extend((method, context.path, dependant) for method in sorted(context.methods or []))
+    return operations
+
+def _dependency_calls(dependant) -> set:
+    """Every callable in the tree: router-level and route-level dependencies plus the endpoint's own parameters."""
+    calls, stack = set(), [dependant] if dependant else []
+    while stack:
+        current = stack.pop()
+        calls.add(current.call)
+        stack.extend(current.dependencies)
+    return calls
+
+def test_every_protected_route_has_the_guard():
+    """Every operation outside PUBLIC resolves get_auth_context and scope_guard somewhere in its dependencies.
+
+    Walks the effective route table, so a router included without the guard or a
+    protected route that loses it shows up here, reserved-prefix fallbacks included.
+    """
+    public = PUBLIC | {("HEAD", path) for method, path in PUBLIC if method == "GET"}
+    operations = _operations()
+
+    unguarded = [
+        f"{method} {path}"
+        for method, path, dependant in operations
+        if (method, path) not in public and not GUARDS <= _dependency_calls(dependant)
+    ]
+    assert unguarded == []
+
+    # The walk is complete: nothing the OpenAPI schema documents is missing from it.
+    documented = {
+        (method.upper(), path) for path, item in app.openapi()["paths"].items() for method in item if method in HTTP_METHODS
+    }
+    assert documented <= {(method, path) for method, path, _ in operations}

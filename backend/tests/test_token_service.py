@@ -53,9 +53,26 @@ def test_migration_006_matches_the_models():
     leftover index), so the comparison is limited to the two new tables.
     """
     with engine.connect() as conn:
-        assert NEW_TABLES <= set(inspect(conn).get_table_names())
+        inspector = inspect(conn)
+        assert NEW_TABLES <= set(inspector.get_table_names())
         context = MigrationContext.configure(conn, opts={"compare_type": True})
         diffs = compare_metadata(context, Base.metadata)
+
+        # What compare_metadata does not look at: a lost UNIQUE on the hash would
+        # let two tokens share a secret, a changed ON DELETE would keep tokens of
+        # deleted accounts or drop audit rows with their token.
+        indexes = {index["name"]: index["unique"] for index in inspector.get_indexes("api_tokens")}
+        assert indexes["ix_api_tokens_token_hash"] is True
+        foreign_keys = {
+            (table, tuple(fk["constrained_columns"]), fk["referred_table"], tuple(fk["referred_columns"]), fk["options"].get("ondelete"))
+            for table in sorted(NEW_TABLES)
+            for fk in inspector.get_foreign_keys(table)
+        }
+        assert foreign_keys == {
+            ("api_tokens", ("user_id",), "users", ("id",), "CASCADE"),
+            ("audit_log", ("user_id",), "users", ("id",), "CASCADE"),
+            ("audit_log", ("api_token_id",), "api_tokens", ("id",), "SET NULL"),
+        }
 
     assert NEW_TABLES <= set(Base.metadata.tables)
     assert [diff for diff in diffs if _table_names(diff) & NEW_TABLES] == []
