@@ -292,10 +292,12 @@ def test_a_cpu_bound_compile_is_stopped_by_the_child():
 
     elapsed = time.monotonic() - started
     assert 1.5 <= elapsed <= 8.0, (elapsed, report)
-    assert report[0] in {"failure", "died"}, report
+    # The soft limit is what stops a Python-level loop: the handler reports and
+    # exits, so the verdict rests on the child's report, not on its death.
+    assert report == ("failure", "CPU time budget exceeded"), report
+    assert process.exitcode == 1
     with pytest.raises(PatternTooComplex):
         regex_guard._judge(report, "a")
-    assert process.exitcode != 0
 
 
 def _insert_legacy_regex_rule(email: str, category_id: int, pattern: str) -> None:
