@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.body_limit import BodySizeLimitMiddleware
+from app.api.errors import RequestIdMiddleware
 from app.api.v1 import auth, budgets, categories, dashboard, imports, presets, rules, transactions
 from app.config import settings
 
@@ -32,8 +33,11 @@ app = FastAPI(
     openapi_url="/api/openapi.json",
 )
 
-# ── Request body size (inside the other middleware, so its 413 keeps their headers) ──
+# ── Request body size (innermost own middleware, so its 413 keeps the other headers) ──
 app.add_middleware(BodySizeLimitMiddleware)
+
+# ── Request ids and error bodies (inside CORS, so error responses keep the CORS headers) ──
+app.add_middleware(RequestIdMiddleware)
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 app.add_middleware(

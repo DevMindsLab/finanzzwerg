@@ -189,7 +189,13 @@ class TransactionService:
         )
 
     def get_monthly_history(self, db: Session, user_id: int, months: int = 12) -> list[MonthlyStats]:
-        """Return stats for the last N calendar months."""
+        """Return stats for the last N calendar months (ending with the current one), oldest first."""
+        today = date.today()
+        # Month arithmetic on a running month index (year * 12 + month), so the
+        # window start can underflow into the previous year.
+        this_month = today.year * 12 + today.month - 1
+        start_year, start_month = divmod(this_month - (months - 1), 12)
+        end_year, end_month = divmod(this_month + 1, 12)
         rows = (
             db.query(
                 extract("year", Transaction.date).label("year"),
@@ -202,10 +208,14 @@ class TransactionService:
                 ).label("expenses"),
                 func.count(Transaction.id).label("cnt"),
             )
-            .filter(Transaction.user_id == user_id, Transaction.status != TransactionStatus.IGNORED)
+            .filter(
+                Transaction.user_id == user_id,
+                Transaction.status != TransactionStatus.IGNORED,
+                Transaction.date >= date(start_year, start_month + 1, 1),
+                Transaction.date < date(end_year, end_month + 1, 1),  # exclusive: future-dated rows stay out
+            )
             .group_by("year", "month")
             .order_by("year", "month")
-            .limit(months)
             .all()
         )
 

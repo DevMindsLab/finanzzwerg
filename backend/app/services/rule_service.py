@@ -8,19 +8,31 @@ Matching order:
 Supported match types:
   - SUBSTRING: case-insensitive substring search
   - EXACT:     case-insensitive full-string comparison
-  - REGEX:     full Python regex match against description
+  - REGEX:     full Python regex match against description, bounded by REGEX_TIMEOUT_SECONDS
 """
 
 import logging
-import re
 
+import regex
 from sqlalchemy.orm import Session
 
 from app.models.rule import MatchType, Rule
 from app.models.transaction import Transaction, TransactionStatus
-from app.schemas.rule import RuleCreate, RuleUpdate
+from app.schemas.rule import RuleCreate, RuleUpdate, validate_regex_pattern
 
 logger = logging.getLogger(__name__)
+
+# Upper bound for a single regex match; a pattern with catastrophic backtracking
+# must not hang the request that applies the rules.
+REGEX_TIMEOUT_SECONDS = 0.1
+
+
+class _RegexCache:
+    """State for one apply run: each rule's compiled pattern and the rules already warned about."""
+
+    def __init__(self) -> None:
+        self.patterns: dict[int, regex.Pattern | None] = {}
+        self.warned: set[int] = set()
 
 
 class RuleService:
@@ -44,7 +56,11 @@ class RuleService:
         rule = self.get_by_id(db, rule_id, user_id)
         if not rule:
             return None
-        for field, value in data.model_dump(exclude_unset=True).items():
+        changes = data.model_dump(exclude_unset=True)
+        # The schema can only check updates carrying both fields; a regex rule
+        # must compile in the combination that is about to be stored.
+        validate_regex_pattern(changes.get("pattern", rule.pattern), changes.get("match_type", rule.match_type))
+        for field, value in changes.items():
             setattr(rule, field, value)
         db.commit()
         db.refresh(rule)
@@ -60,7 +76,7 @@ class RuleService:
 
     # ── Matching ─────────────────────────────────────────────────────────────
 
-    def matches(self, rule: Rule, description: str) -> bool:
+    def matches(self, rule: Rule, description: str, cache: _RegexCache | None = None) -> bool:
         desc_lower = description.lower()
         match rule.match_type:
             case MatchType.SUBSTRING:
@@ -68,17 +84,40 @@ class RuleService:
             case MatchType.EXACT:
                 return rule.pattern.lower() == desc_lower
             case MatchType.REGEX:
-                try:
-                    return bool(re.search(rule.pattern, description, re.IGNORECASE))
-                except re.error as exc:
-                    logger.warning("Invalid regex in rule %d: %s", rule.id, exc)
-                    return False
+                return self._regex_matches(rule, description, cache or _RegexCache())
             case _:
                 return False
 
-    def find_matching_rule(self, rules: list[Rule], description: str) -> Rule | None:
+    def _regex_matches(self, rule: Rule, description: str, cache: _RegexCache) -> bool:
+        if rule.id not in cache.patterns:
+            # Compiled in-process and unbounded: regex_guard keeps such patterns
+            # out of the database on write, but patterns stored before that guard
+            # existed are still compiled here on every apply run.
+            try:
+                cache.patterns[rule.id] = regex.compile(rule.pattern, regex.IGNORECASE)
+            except regex.error as exc:
+                cache.patterns[rule.id] = None
+                logger.warning("Rule %d: regex %r does not compile, treated as not matching: %s", rule.id, rule.pattern, exc)
+        pattern = cache.patterns[rule.id]
+        if pattern is None:
+            return False
+        try:
+            return bool(pattern.search(description, timeout=REGEX_TIMEOUT_SECONDS))
+        except TimeoutError:
+            if rule.id not in cache.warned:
+                cache.warned.add(rule.id)
+                logger.warning(
+                    "Rule %d: regex %r timed out after %gs, treated as not matching",
+                    rule.id, rule.pattern, REGEX_TIMEOUT_SECONDS,
+                )
+            return False
+
+    def find_matching_rule(
+        self, rules: list[Rule], description: str, cache: _RegexCache | None = None
+    ) -> Rule | None:
+        cache = cache if cache is not None else _RegexCache()
         for rule in rules:  # already sorted by priority desc
-            if rule.is_active and self.matches(rule, description):
+            if rule.is_active and self.matches(rule, description, cache):
                 return rule
         return None
 
@@ -104,9 +143,10 @@ class RuleService:
 
         transactions = q.all()
         categorized = 0
+        cache = _RegexCache()
 
         for txn in transactions:
-            rule = self.find_matching_rule(rules, txn.description)
+            rule = self.find_matching_rule(rules, txn.description, cache)
             if rule:
                 txn.category_id = rule.category_id
                 txn.status = TransactionStatus.CATEGORIZED
@@ -119,16 +159,21 @@ class RuleService:
         return categorized
 
     def reapply_all_rules(self, db: Session, user_id: int) -> int:
-        """Apply all active rules to ALL transactions for a user, overriding existing categorizations."""
+        """Apply all active rules to all transactions except ignored ones, overriding existing categorizations."""
         rules = self.get_all(db, user_id, active_only=True)
         if not rules:
             return 0
 
-        transactions = db.query(Transaction).filter(Transaction.user_id == user_id).all()
+        transactions = (
+            db.query(Transaction)
+            .filter(Transaction.user_id == user_id, Transaction.status != TransactionStatus.IGNORED)
+            .all()
+        )
         updated = 0
+        cache = _RegexCache()
 
         for txn in transactions:
-            rule = self.find_matching_rule(rules, txn.description)
+            rule = self.find_matching_rule(rules, txn.description, cache)
             if rule:
                 if txn.category_id != rule.category_id or txn.status != TransactionStatus.CATEGORIZED:
                     txn.category_id = rule.category_id

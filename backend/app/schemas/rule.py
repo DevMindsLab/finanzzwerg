@@ -1,14 +1,28 @@
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.models.rule import MatchType
 from app.schemas.category import CategoryResponse
+from app.services.regex_guard import ensure_compilable
+
+# Which transactions the rules are applied to after a rule write or on POST /rules/apply:
+# "inbox" only touches uncategorized transactions, "all" re-applies to every transaction
+# except ignored ones.
+ApplyMode = Literal["inbox", "all"]
+
+
+def validate_regex_pattern(pattern: str, match_type: MatchType) -> None:
+    """Raise ValueError when a regex rule's pattern does not compile or is too costly to compile."""
+    if MatchType(match_type) is not MatchType.REGEX:
+        return
+    ensure_compilable(pattern)
 
 
 class RuleBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
-    pattern: str = Field(..., min_length=1, max_length=500)
+    pattern: str = Field(..., min_length=1, max_length=200)
     match_type: MatchType = MatchType.SUBSTRING
     category_id: int
     is_active: bool = True
@@ -16,16 +30,27 @@ class RuleBase(BaseModel):
 
 
 class RuleCreate(RuleBase):
-    pass
+    @model_validator(mode="after")
+    def _regex_pattern_must_compile(self) -> "RuleCreate":
+        validate_regex_pattern(self.pattern, self.match_type)
+        return self
 
 
 class RuleUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
-    pattern: str | None = Field(default=None, min_length=1, max_length=500)
+    pattern: str | None = Field(default=None, min_length=1, max_length=200)
     match_type: MatchType | None = None
     category_id: int | None = None
     is_active: bool | None = None
     priority: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _regex_pattern_must_compile(self) -> "RuleUpdate":
+        # Updates carrying only one of the two fields are checked by the rule
+        # service against the values stored on the rule.
+        if self.pattern is not None and self.match_type is not None:
+            validate_regex_pattern(self.pattern, self.match_type)
+        return self
 
 
 class RuleResponse(RuleBase):
