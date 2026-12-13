@@ -11,7 +11,9 @@ the API can set, plus what a restore of a deleted row needs.
 
 The routers read the row a write touches inside the transaction, after the
 lock, so that limits and before-states judge the row as it is committed when
-the write is serialized.
+the write is serialized. The lock order — token row first, data rows after —
+is also that of an account deletion (`auth_service.delete_account`), so the
+two cannot wait for each other.
 """
 from __future__ import annotations
 

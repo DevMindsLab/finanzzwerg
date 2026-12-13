@@ -214,6 +214,42 @@ def test_a_token_that_stopped_being_valid_while_its_write_waited_is_refused_unde
         assert [t["description"] for t in list_transactions(client, jwt)] == ["Coffee"]
 
 
+def test_account_deletion_does_not_deadlock_with_a_write_in_flight(client, make_user, db):
+    """The user deletes the account while a write of their token is in flight (held between its count and its write).
+    Both take the token's row first and the data rows after (auth_service.delete_account, agent_writes), so the
+    deletion waits for the write, the write commits, and the deletion removes what it wrote with everything else:
+    204 and 204, nobody aborted by a deadlock. (Had the deletion reached the token row while holding the data rows,
+    which it did before, each waited for the other.) The other acceptable order — the deletion first, the write then
+    finds the token gone — is pinned by the account-deleted case above."""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"allow_delete": True})
+    user_id = writer.user.id
+    txn = client.post(f"{TXNS}/", headers=auth(jwt), json=_payload()).json()
+    assert client.get(f"{API}/categories/", headers=writer.headers).status_code == 200  # last_used_at is fresh
+
+    with a_held_after_its_count() as rendezvous:
+        write_thread, write = request_in_thread(lambda: client.delete(f"{TXNS}/{txn['id']}", headers=writer.headers))
+        assert rendezvous.a_counted.wait(TIMEOUT), "the write never reached its count"
+        deletion_thread, deletion = request_in_thread(
+            lambda: client.request("DELETE", f"{API}/auth/me", headers=auth(jwt), json={"password": PASSWORD})
+        )
+        try:
+            wait_for_lock_waiters(1)  # the deletion waits for the write's lock on the token's row
+        finally:
+            rendezvous.release_a.set()
+        write_thread.join(TIMEOUT)
+        deletion_thread.join(TIMEOUT)
+        assert not write_thread.is_alive() and not deletion_thread.is_alive(), "a request did not finish"
+
+    assert write["response"].status_code == 204, write["response"].text
+    assert deletion["response"].status_code == 204, deletion["response"].text
+    # The account is gone, with the row the write deleted and the entry it wrote.
+    assert client.get(f"{API}/auth/me", headers=auth(jwt)).status_code == 401
+    db.expire_all()
+    assert db.query(User).filter(User.email == email).count() == 0
+    assert db.query(AuditLog).filter(AuditLog.user_id == user_id).count() == 0
+
+
 def test_every_agent_write_locks_the_token_before_its_first_count(client, make_user, db):
     """The whole write surface: each request locks the token's row first and counts after that, the bulk and import paths included."""
     email, jwt = make_user()
