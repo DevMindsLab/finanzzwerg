@@ -125,7 +125,7 @@ export default function AgentsPage() {
             </div>
           </div>
         ) : error ? (
-          <div className="card flex items-center gap-3 text-rose-600 p-6">
+          <div className="card flex items-center gap-3 text-rose-600 dark:text-rose-400 p-6">
             <AlertCircle className="w-5 h-5 shrink-0" />
             <p role="alert">{t("agents.load_error")}</p>
           </div>

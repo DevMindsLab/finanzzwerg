@@ -199,7 +199,7 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
             <span role="status" className="sr-only">{t("agents.loading")}</span>
           </div>
         ) : query.isError ? (
-          <div className="flex flex-col items-center justify-center gap-3 h-40 text-rose-600 p-6">
+          <div className="flex flex-col items-center justify-center gap-3 h-40 text-rose-600 dark:text-rose-400 p-6">
             <div className="flex items-center gap-3">
               <AlertCircle className="w-5 h-5 shrink-0" />
               <p role="alert">{t("agents.activity.load_error")}</p>
@@ -267,20 +267,18 @@ export default function ActivityLog({ tokens }: { tokens: ApiToken[] }) {
                   <ul className="mt-3 space-y-1">
                     {group.entries.map((entry) => {
                       const parts = changeParts(entry);
+                      // An undone row is not dimmed: its texts keep full contrast; the badge and the strike-through say that it is undone.
                       return (
                         <li
                           key={entry.id}
-                          className={cn(
-                            "flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg px-3 py-2 bg-slate-50 dark:bg-slate-900/40",
-                            entry.undone && "opacity-75",
-                          )}
+                          className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg px-3 py-2 bg-slate-50 dark:bg-slate-900/40"
                         >
                           <div className="min-w-0 flex-1 text-sm">
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                              <span className="font-medium text-slate-700 dark:text-slate-200">
+                              <span className={cn("font-medium text-slate-700 dark:text-slate-200", entry.undone && "line-through")}>
                                 {t(actionKey(entry.action), { defaultValue: entry.action })}
                               </span>
-                              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">{resourceLabel(t, entry)}</span>
+                              <span className={cn("font-mono text-xs text-slate-500 dark:text-slate-400", entry.undone && "line-through")}>{resourceLabel(t, entry)}</span>
                               {entry.undone && (
                                 <Badge variant="default">
                                   <Undo2 className="w-3 h-3" />

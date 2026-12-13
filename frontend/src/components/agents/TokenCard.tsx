@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import toast from "react-hot-toast";
-import { Ban, Pencil, X } from "lucide-react";
+import { Ban, Lock, Pencil, X } from "lucide-react";
 import { apiError } from "@/api/client";
 import { pauseToken, resumeToken, updateToken } from "@/api/tokens";
 import type { ApiToken } from "@/types";
@@ -273,13 +273,16 @@ export default function TokenCard({ token, onRevoke }: { token: ApiToken; onRevo
                   "min-w-0 px-3 py-2 text-left text-sm transition-colors aria-disabled:cursor-not-allowed",
                   active
                     ? "bg-brand-50 dark:bg-brand-900/40 text-brand-700 dark:text-brand-200"
-                    : "text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50",
-                  !candidate.unlocked && "opacity-75",
+                    : // Not dimmed: a locked option keeps its contrast, the lock, the not-allowed cursor and aria-disabled say that it is locked.
+                      "text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50 aria-disabled:hover:bg-transparent dark:aria-disabled:hover:bg-transparent",
                 )}
               >
                 <span className="block font-medium">{t(candidate.labelKey)}</span>
                 {!candidate.unlocked && (
-                  <span className="block text-xs font-normal text-amber-700 dark:text-amber-400">{t("agents.level_locked")}</span>
+                  <span className="flex items-center gap-1 text-xs font-normal text-amber-700 dark:text-amber-400">
+                    <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    {t("agents.level_locked")}
+                  </span>
                 )}
               </button>
             );
