@@ -2,7 +2,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.category import Category
-from app.models.transaction import Transaction
+from app.models.transaction import Transaction, TransactionStatus
 from app.schemas.category import CategoryCreate, CategoryUpdate
 
 
@@ -45,11 +45,19 @@ class CategoryService:
         category = self.get_by_id(db, category_id, user_id)
         if not category:
             return False
-        # Unlink user's transactions before deleting
-        db.query(Transaction).filter(
+        linked = db.query(Transaction).filter(
             Transaction.category_id == category_id,
             Transaction.user_id == user_id,
-        ).update({"category_id": None})
+        )
+        # Categorized transactions go back to the inbox; ignored ones keep
+        # their status (and still lose the link). Without the status reset
+        # they ended up as "categorized without category" and were invisible
+        # in the inbox.
+        linked.filter(Transaction.status == TransactionStatus.CATEGORIZED).update(
+            {"category_id": None, "status": TransactionStatus.UNCATEGORIZED},
+            synchronize_session=False,
+        )
+        linked.update({"category_id": None}, synchronize_session=False)
         db.delete(category)
         db.commit()
         return True
