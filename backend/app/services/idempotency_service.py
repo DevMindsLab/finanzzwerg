@@ -5,8 +5,15 @@ right after the token's row lock (agent_writes.agent_transaction): two requests 
 there. The first inserts the key's row with the write; a retry with the same request finds the row and answers
 the stored answer (`IdempotentReplay`), one with another request answers 422 `idempotency_conflict`, one that
 finds a row without an answer answers 409 `idempotency_in_progress` until the row is 24 hours old, then takes it
-over. Only a successful answer is stored (the middleware in app.main, after the route answered): a failed write
-rolled back with its row, a refused one never wrote one, and the same key can be retried either way.
+over. Only a successful answer is stored (the middleware in app.main, once the last of its bytes was sent): a
+failed write rolled back with its row, a refused one never wrote one, and the same key can be retried either way.
+
+What the key does not promise: that a 5xx or a timeout means nothing was written. A write whose transaction
+committed and whose answer never got stored — the request died after the commit, the storing failed, the answer
+was not JSON (`store`) — leaves its row without an answer: the key answers 409 until the row is 24 hours old,
+and from then on the take-over runs the write AGAIN. So after a 5xx or a timeout an agent reads the resource
+first (a listing, a lookup by name) before it reuses the key or sends the write anew; only a retry that answers
+the stored answer (`Idempotent-Replayed: true`) proves that the write happened exactly once.
 
 The hash covers the method, the path with its query string and the body; a multipart body by its parts, never
 by its boundary (`hashed_body`). The clock is an attribute, so a test can move the 24 hours.
@@ -15,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,6 +40,8 @@ from app.models.idempotency_key import IdempotencyKey
 
 if TYPE_CHECKING:
     from app.api.deps import AuthContext
+
+logger = logging.getLogger(__name__)
 
 HEADER = "Idempotency-Key"
 REPLAYED_HEADER = "Idempotent-Replayed"
@@ -218,8 +228,9 @@ class IdempotencyService:
                 raise IdempotentReplay(row.response_status, row.response_body)
             raise ApiError(422, CONFLICT, CONFLICT_DETAIL)
         elif self.clock() - row.created_at >= IN_PROGRESS_MAX_AGE:
-            # The request that wrote the row never came to store its answer and is not running any more:
-            # the row belongs to this request now.
+            # The request that wrote the row never came to store its answer and is not running any more: the row
+            # belongs to this request now. Its write may have been committed (the module docstring): the take-over
+            # repeats it, which is why an agent reads before it reuses a key after a 5xx.
             now = self.clock()
             row.request_hash = claim.request_hash
             row.response_status = None
@@ -232,10 +243,27 @@ class IdempotencyService:
         return row.id
 
     def store(self, db: Session, claim: IdempotencyClaim, status_code: int, body: bytes) -> None:
-        """The answer of the request that owns the row — its transaction committed it —, after the route answered: the
-        status and the JSON body (None for no body, a 204). Only a row still without an answer is written, in a
-        session of its own."""
-        stored = json.loads(body) if body else None
+        """The answer of the request that owns the row — its transaction committed it —, once the last of its bytes was
+        sent: the status and the JSON body (None for no body, a 204). Only a row still without an answer is written, in
+        a session of its own.
+
+        A body that is not JSON cannot be stored, since the replay answers the stored body as JSON. No route of this
+        API answers a 2xx that is not one; should one, the reason is warned about and the row is left as it is —
+        without its answer, 409 until the 24 hour take-over repeats the write — instead of the decoder's exception
+        ending in the middleware's generic handler.
+        """
+        try:
+            stored = json.loads(body) if body else None
+        except ValueError as exc:
+            logger.warning(
+                "The %d answer for Idempotency-Key %r (row %d) is not JSON (%s) and cannot be stored; the key stays "
+                "without its answer, 409 until the 24 hour take-over repeats the write",
+                status_code,
+                claim.key,
+                claim.row_id,
+                exc,
+            )
+            return
         db.execute(
             update(IdempotencyKey)
             .where(IdempotencyKey.id == claim.row_id, IdempotencyKey.response_status.is_(None))
@@ -246,9 +274,10 @@ class IdempotencyService:
     def release(self, db: Session, claim: IdempotencyClaim) -> None:
         """The route refused the request (4xx) after its transaction had committed the row: nothing was written —
         the four routes that answer their 404 after the block looked the row up inside it and found nothing —,
-        so the key is free again and the same key can be retried. Never a rolled back row: `row_id` is set only
-        after the commit, so a refusal raised inside the transaction (its rollback undid the claim) does not come
-        here, and a refused take-over leaves the stranded row to the 24 hour rule."""
+        so the key is free again and the same key can be retried. The invariant is `agent_writes.agent_transaction`'s.
+        Never a rolled back row: `row_id` is set only after the commit, so a refusal raised inside the transaction
+        (its rollback undid the claim) does not come here, and a refused take-over leaves the stranded row to the
+        24 hour rule."""
         db.execute(
             delete(IdempotencyKey).where(IdempotencyKey.id == claim.row_id, IdempotencyKey.response_status.is_(None))
         )

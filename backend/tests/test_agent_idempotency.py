@@ -27,7 +27,7 @@ from idem_helpers import (
 from lock_helpers import TIMEOUT, a_held_after_its_count, request_in_thread
 
 from app.api.v1 import imports
-from app.services.idempotency_service import IdempotencyService
+from app.services.idempotency_service import IdempotencyClaim, IdempotencyService, idempotency_service
 from app.services.rate_limit_service import RateLimiter
 from app.services.transaction_service import transaction_service
 
@@ -397,6 +397,27 @@ def test_a_failure_to_store_the_answer_is_logged_and_the_answer_still_goes_out(c
     assert len(errors) == 1, [record.getMessage() for record in errors]
     assert REQUEST_ID in errors[0].getMessage() and "Idempotency-Key" in errors[0].getMessage()
     assert client.post(f"{TXNS}/", headers=with_key(writer.headers), json=_payload()).status_code == 409
+
+
+def test_an_answer_that_is_not_json_is_left_unstored_with_a_warning_that_names_the_reason(client, make_user, db, caplog):
+    """Only JSON can be stored under a key, since the replay answers it as JSON: a 2xx whose body is not one — no route
+    of this API answers that, but the middleware stores whatever went out — is left as it is by store(). A warning names
+    the reason and nothing is raised (before: the decoder's exception, which the middleware logged as an error); the row
+    stays without its answer, so the key answers 409 until the 24 hour take-over repeats the write."""
+    email, _ = make_user()
+    writer = agent(db, email)
+    row = response_less_row(db, writer, path=f"{TXNS}/", body=_body(), created_at=datetime.now(timezone.utc))
+    claim = IdempotencyClaim(key=KEY, request_hash=row.request_hash, row_id=row.id)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.idempotency_service"):
+        idempotency_service.store(db, claim, 200, b"<html>not JSON</html>")
+
+    after, = keys(db)
+    assert (after.id, after.response_status, after.response_body) == (row.id, None, None)
+    warnings = [record for record in caplog.records if record.name == "app.services.idempotency_service"]
+    assert len(warnings) == 1, [record.getMessage() for record in warnings]
+    message = warnings[0].getMessage()
+    assert warnings[0].levelno == logging.WARNING and "not JSON" in message and KEY in message
 
 
 def test_a_replay_is_rate_limited_as_any_request_is(client, make_user, db, monkeypatch):

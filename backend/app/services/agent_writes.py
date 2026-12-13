@@ -11,7 +11,8 @@ the API can set, plus what a restore of a deleted row needs.
 
 The routers read the row a write touches inside the transaction, after the
 lock, so that limits and before-states judge the row as it is committed when
-the write is serialized. The lock order — token row first, data rows after —
+the write is serialized — and so that a refusal raised there rolls the key row
+back. The lock order — token row first, data rows after —
 is also that of an account deletion (`auth_service.delete_account`), so the
 two cannot wait for each other.
 
@@ -21,7 +22,10 @@ each other on the lock, the key row is written with the change, and a replay
 or a refusal ends the transaction like any exception — nothing is left behind.
 The row's id reaches the context only once the transaction committed: the
 middleware ends the row (stored answer, released key) only for the request
-whose transaction committed it.
+whose transaction committed it. A refusal a route answers after the block must
+mean that nothing was written (`agent_transaction`), which is what the release
+of a 4xx relies on; the create routes therefore look their names up inside the
+block, like every other check.
 """
 from __future__ import annotations
 
@@ -121,6 +125,14 @@ def agent_transaction(db: Session, ctx: AuthContext) -> Iterator[FlushOnlySessio
 
     After the commit the key row's id is handed to the context (`IdempotencyClaim.row_id`): a request that was
     rolled back never owns the row it claimed.
+
+    The invariant the release of a key row relies on (idempotency_service.release; the middleware in app.main
+    applies it to a 4xx): a 4xx answered after this block means that nothing was written — the route looked
+    something up inside the block, found nothing, committed the key row alone and raised after the block, as the
+    four 404 routes do. A route that writes inside the block must not raise a 4xx afterwards: the write would
+    stand while the key row is released, and a retry with the same key would write a second time. A refusal
+    belongs inside the block, where the rollback undoes the write and the key row together (the limits, the
+    taken names of the create routes, the ownership of a budget's category).
     """
     try:
         lock_token(db, ctx)
