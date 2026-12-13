@@ -10,6 +10,8 @@ from app.services.import_service import import_service
 router = APIRouter()
 
 _READ_CHUNK_SIZE = 1024 * 1024
+# Content-Length covers the whole multipart request, boundaries and part headers included.
+ENVELOPE_ALLOWANCE = 64 * 1024
 
 
 @router.get("/", response_model=list[ImportJobResponse])
@@ -62,7 +64,7 @@ async def upload_csv(
         declared_length = int(request.headers.get("content-length", ""))
     except ValueError:
         declared_length = 0
-    if declared_length > max_bytes:
+    if declared_length > max_bytes + ENVELOPE_ALLOWANCE:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"File exceeds the {settings.MAX_UPLOAD_SIZE_MB} MB limit.",
