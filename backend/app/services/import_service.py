@@ -6,12 +6,15 @@ import logging
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.csv_parser import ParseResult, parse_csv
 from app.models.import_job import ImportJob, ImportJobStatus
+from app.models.transaction import Transaction
 from app.schemas.import_job import CSVProfile, ImportJobResponse
 from app.schemas.transaction import TransactionCreate
+from app.services import lock_order
 from app.services.rule_service import rule_service
 from app.services.transaction_service import transaction_service
 
@@ -28,6 +31,17 @@ class ImportService:
         )
 
     def delete_all(self, db: Session, user_id: int) -> int:
+        """The user's import history, in the lock order (services/lock_order.py): the transactions of those jobs are
+        locked first. The bulk DELETE's referential action (transactions.import_job_id ON DELETE SET NULL) locks
+        those rows while it holds the jobs — import_jobs, then transactions, the order an undo that locks an imported
+        transaction and restores a deleted imported row (its INSERT takes the key-share lock on the job) takes in
+        reverse; the two closed a cycle and PostgreSQL aborted one of them with a deadlock error."""
+        lock_order.lock_rows(
+            db,
+            Transaction,
+            Transaction.user_id == user_id,
+            Transaction.import_job_id.in_(select(ImportJob.id).where(ImportJob.user_id == user_id)),
+        )
         count = db.query(ImportJob).filter(ImportJob.user_id == user_id).count()
         db.query(ImportJob).filter(ImportJob.user_id == user_id).delete()
         db.commit()

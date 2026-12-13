@@ -11,7 +11,7 @@ from sqlalchemy import String, event, insert, select
 
 from agent_helpers import REQUEST_ID, agent
 from app.database import SessionLocal, engine
-from app.models import AuditLog, Budget, Category, CSVPreset, Rule, Transaction
+from app.models import AuditLog, Budget, Category, CSVPreset, ImportJob, Rule, Transaction
 from app.services import agent_writes
 from helpers import API, auth, create_category, upload_csv
 from conftest import PASSWORD
@@ -1438,6 +1438,47 @@ def test_an_undo_and_a_rule_update_with_its_apply_never_deadlock(client, make_us
     assert db.get(Rule, rule["id"]).category_id == other["id"]
     assert [m.resource_id for m in undo_rows(db, a.user.id)] == [str(rows[0].id)]
     assert [r.action for r in agent_rows(db, b.token.id)] == ["rule.update", "transaction.categorize"]
+
+
+def test_an_undo_and_the_cleared_import_history_never_deadlock(client, make_user, db):
+    """The opposite-order pair the review found outside the order: the clear-history (DELETE /api/v1/imports/) ran its
+    bulk DELETE on import_jobs and let the database's SET NULL on transactions.import_job_id touch the job's
+    transactions after — import_jobs, then transactions, while it held the job's row. An undo holding FOR UPDATE on
+    an imported transaction of that job and restoring a deleted imported row (its INSERT takes the key-share lock on
+    the job) takes transactions, then import_jobs. Held right after its lock on the transaction, with the clear-history
+    waiting on that transaction, the undo's restore waited on the job: PostgreSQL aborted the clear-history with a 500
+    (DeadlockDetected) and the undo answered 200.
+
+    The clear-history locks the user's transactions of those jobs first now (transactions, then import_jobs, as the
+    undo and the account deletion do): it waits for the undo's lock, the undo finishes, and it clears the history on
+    the restored rows. Both answer, neither with a 500."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    job = upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"], ["2026-01-08", "-2.00", "Metzger"]])
+    t1, t2 = sorted(client.get(f"{TXNS}/", headers=auth(jwt), params={"page_size": 200}).json()["items"], key=lambda t: t["id"])
+    assert {txn_row(db, t["id"]).import_job_id for t in (t1, t2)} == {job["id"]}
+    # The older unit: T1 categorised — a row the undo locks FOR UPDATE. The newer one: T2 deleted — restored by an
+    # INSERT under the job, which the undo-since applies first.
+    assert client.post(f"{TXNS}/{t1['id']}/categorize", headers=writer.headers, json={"category_id": create_category(client, jwt, "Kiosk")["id"]}).status_code == 200
+    assert client.delete(f"{TXNS}/{t2['id']}", headers=writer.headers).status_code == 204
+    categorize_entry = entry_by_action(db, writer.token.id, "transaction.categorize")
+    delete_entry = entry_by_action(db, writer.token.id, "transaction.delete")
+
+    with held_after(data_lock("transactions"), lambda: undo_since(client, jwt, categorize_entry.id)) as (u, join):
+        clear_thread, cleared = request_in_thread(lambda: client.delete(f"{API}/imports/", headers=auth(jwt)))
+        join(clear_thread)
+        wait_for_lock_waiters(1)  # the clear-history waits for the undo's lock on T1
+        assert "response" not in cleared, "the clear-history answered while the undo held the transaction"
+
+    assert u["response"].status_code == 200, u["response"].text
+    assert u["response"].json() == {"undone": 2, "skipped": 0}
+    assert cleared["response"].status_code == 204, cleared["response"].text
+    assert db.query(ImportJob).filter(ImportJob.user_id == writer.user.id).count() == 0
+    restored, uncategorized = txn_row(db, t2["id"]), txn_row(db, t1["id"])
+    assert (restored.description, restored.import_job_id) == ("Metzger", None)  # back under the job, then unlinked by the clear
+    assert (uncategorized.category_id, uncategorized.status.value, uncategorized.import_job_id) == (None, "uncategorized", None)
+    assert [m.resource_id for m in undo_rows(db, writer.user.id)] == [str(delete_entry.id), str(categorize_entry.id)]
+    assert client.get(f"{API}/imports/", headers=auth(jwt)).json() == []
 
 
 # ── The gaps the undo review named ───────────────────────────────────────────
