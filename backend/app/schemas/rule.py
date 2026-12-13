@@ -21,6 +21,20 @@ def validate_regex_pattern(pattern: str, match_type: MatchType) -> None:
     ensure_compilable(pattern)
 
 
+def validate_auto_rule_pattern(pattern: str) -> None:
+    """Raise ValueError when a pattern for an auto-created rule is not regex-ready.
+
+    Auto rules match as substrings, but the rule editor can switch the match type
+    to regex later, so the pattern must compile at creation time.
+    """
+    ensure_compilable(pattern)
+
+
+def pattern_error_detail(exc: Exception) -> list[dict]:
+    """422 detail for an unusable pattern, shaped like FastAPI's body validation errors."""
+    return [{"type": "value_error", "loc": ["body"], "msg": f"Value error, {exc}"}]
+
+
 class RuleBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     pattern: str = Field(..., min_length=1, max_length=200)

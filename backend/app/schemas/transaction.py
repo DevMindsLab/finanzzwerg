@@ -38,7 +38,7 @@ class TransactionCategorize(BaseModel):
 
     category_id: int
     create_rule: bool = False
-    rule_pattern: str | None = Field(default=None, min_length=1, max_length=500)
+    rule_pattern: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class BulkCategorize(BaseModel):
