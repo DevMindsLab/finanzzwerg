@@ -1,0 +1,193 @@
+"""Agent tokens: read access within their scopes, never the user-only routes."""
+import pytest
+from fastapi import Request
+from fastapi.security import HTTPAuthorizationCredentials
+
+from app.api.deps import USER_SCOPES, get_auth_context
+from app.database import SessionLocal
+from app.models import ApiToken
+from app.services.auth_service import auth_service
+from app.services.token_service import token_service
+from helpers import auth, list_transactions, upload_csv
+
+API = "/api/v1"
+EVERY_SCOPE = [
+    "read",
+    "write:transactions",
+    "write:rules",
+    "write:categories",
+    "write:budgets",
+    "write:imports",
+]
+
+
+@pytest.fixture
+def db():
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def agent_token(db, email: str, scopes: list[str]) -> str:
+    """A token created directly through the service; the management routes come later."""
+    user = auth_service.get_by_email(db, email)
+    _, secret = token_service.create(db, user.id, "test agent", scopes, None)
+    return secret
+
+
+def test_agent_token_can_read_transactions(client, make_user, db):
+    email, jwt = make_user()
+    upload_csv(client, jwt, [["2026-01-05", "-12.50", "Supermarkt"]])
+    _, stranger = make_user()
+    upload_csv(client, stranger, [["2026-01-06", "-1.00", "Somebody else"]])
+    secret = agent_token(db, email, ["read"])
+
+    items = list_transactions(client, secret)
+
+    assert len(items) == 1
+    assert items[0]["description"] == "Supermarkt"
+
+
+def test_agent_token_cannot_write_without_scope(client, make_user, db):
+    email, jwt = make_user()
+    secret = agent_token(db, email, ["read"])
+
+    response = client.post(f"{API}/categories/", headers=auth(secret), json={"name": "Agent attempt"})
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Token lacks scope 'write:categories'."
+    names = [category["name"] for category in client.get(f"{API}/categories/", headers=auth(jwt)).json()]
+    assert "Agent attempt" not in names
+
+
+def test_revoked_token_is_401(client, make_user, db):
+    email, _ = make_user()
+    user = auth_service.get_by_email(db, email)
+    token, secret = token_service.create(db, user.id, "cli", ["read"], None)
+    token_service.revoke(db, token.id, user.id)
+
+    response = client.get(f"{API}/transactions/", headers=auth(secret))
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or revoked token."
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_unknown_agent_token_is_401(client, make_user):
+    make_user()
+
+    response = client.get(f"{API}/transactions/", headers=auth("fzw_" + "x" * 40))
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or revoked token."
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_agent_token_cannot_reach_tokens(client, make_user, db):
+    email, _ = make_user()
+    secret = agent_token(db, email, EVERY_SCOPE)
+
+    response = client.get(f"{API}/tokens", headers=auth(secret))
+
+    assert response.status_code == 403  # not 404: the guard answers before the route would
+    assert response.json()["detail"] == "Not allowed with an agent token."
+
+
+def test_user_jwt_still_works_unchanged(client, make_user):
+    email, jwt = make_user()
+
+    me = client.get(f"{API}/auth/me", headers=auth(jwt))
+    assert me.status_code == 200
+    assert me.json()["email"] == email
+    assert client.get(f"{API}/categories/", headers=auth(jwt)).status_code == 200
+    assert client.post(f"{API}/categories/", headers=auth(jwt), json={"name": "Mine"}).status_code == 201
+
+
+def test_login_ignores_a_stale_bearer_token(client):
+    """The frontend attaches the stored token to every request, a new login included."""
+    credentials = {"email": "stale@example.com", "password": "stale-bearer-pass-123"}
+    registered = client.post(f"{API}/auth/register", json=credentials)
+    assert registered.status_code == 201, registered.text
+
+    for stale in (registered.json()["access_token"], "fzw_" + "x" * 40):
+        response = client.post(f"{API}/auth/login", headers=auth(stale), json=credentials)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["access_token"]
+
+
+def test_auth_context_is_resolved_once_per_request(client, make_user, db, monkeypatch):
+    email, _ = make_user()
+    secret = agent_token(db, email, ["read"])
+    seen = []
+    real_verify = token_service.verify
+
+    def counting_verify(session, candidate):
+        seen.append(candidate)
+        return real_verify(session, candidate)
+
+    monkeypatch.setattr(token_service, "verify", counting_verify)
+
+    response = client.get(f"{API}/transactions/", headers=auth(secret))
+
+    assert response.status_code == 200
+    assert seen == [secret]
+
+
+def _resolve(db, secret: str) -> tuple[Request, object]:
+    request = Request({"type": "http", "method": "GET", "path": "/api/v1/transactions/", "headers": []})
+    credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=secret)
+    return request, get_auth_context(request, credentials, db)
+
+
+def test_auth_context_is_stored_on_request_state(client, make_user, db):
+    email, jwt = make_user()
+    secret = agent_token(db, email, ["read"])
+    token_id = db.query(ApiToken).one().id
+
+    agent_request, agent = _resolve(db, secret)
+    user_request, user = _resolve(db, jwt)
+
+    assert agent_request.state.auth is agent
+    assert (agent.actor, agent.token_id, agent.user.email) == ("agent", token_id, email)
+    assert (agent.has("read"), agent.has("write:rules")) == (True, False)
+
+    user_request, user = _resolve(db, jwt)
+    assert user_request.state.auth is user
+    assert (user.actor, user.token_id, user.scopes) == ("user", None, USER_SCOPES)
+
+
+def test_inactive_user_with_valid_token_is_401(client, make_user, db):
+    email, jwt = make_user()
+    secret = agent_token(db, email, ["read"])
+    user = auth_service.get_by_email(db, email)
+    user.is_active = False
+    db.commit()
+
+    for credentials in (jwt, secret):
+        response = client.get(f"{API}/transactions/", headers=auth(credentials))
+
+        assert response.status_code == 401
+        assert response.json()["detail"] == "User not found or inactive."
+
+
+def test_agent_token_cannot_delete_account(client, make_user, db):
+    email, jwt = make_user()
+    secret = agent_token(db, email, EVERY_SCOPE)
+
+    # The guard answers before the body is even read, so the password plays no part.
+    response = client.request("DELETE", f"{API}/auth/me", headers=auth(secret), json={"password": "correct horse"})
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Not allowed with an agent token."
+    assert client.get(f"{API}/auth/me", headers=auth(jwt)).status_code == 200
+
+
+def test_health_and_openapi_stay_public(client, make_user):
+    make_user()
+
+    for path in ("/health", "/api/openapi.json", "/api/docs"):
+        assert client.get(path).status_code == 200
+        assert client.get(path, headers=auth("fzw_" + "x" * 40)).status_code == 200

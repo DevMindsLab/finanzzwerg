@@ -1,7 +1,8 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import DB, CurrentUser
+from app.api.scopes import scope_guard
 from app.core.security import create_access_token
 from app.core.seeder import seed_default_categories
 from app.models.user import User
@@ -37,12 +38,12 @@ def login(data: UserLogin, db: Session = DB):
     return TokenResponse(access_token=token, user=UserResponse.model_validate(user))
 
 
-@router.get("/me", response_model=UserResponse)
+@router.get("/me", response_model=UserResponse, dependencies=[Depends(scope_guard)])
 def me(current_user: User = CurrentUser):
     return current_user
 
 
-@router.patch("/me", response_model=UserResponse)
+@router.patch("/me", response_model=UserResponse, dependencies=[Depends(scope_guard)])
 def update_me(data: UserProfileUpdate, db: Session = DB, current_user: User = CurrentUser):
     updated, error = auth_service.update_profile(db, current_user, data)
     if error:
@@ -50,7 +51,7 @@ def update_me(data: UserProfileUpdate, db: Session = DB, current_user: User = Cu
     return updated
 
 
-@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(scope_guard)])
 def delete_me(data: AccountDeleteRequest, db: Session = DB, current_user: User = CurrentUser):
     error = auth_service.delete_account(db, current_user, data.password)
     if error:

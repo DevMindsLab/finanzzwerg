@@ -1,15 +1,32 @@
 from collections.abc import Generator
+from dataclasses import dataclass
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core.security import decode_access_token
 from app.database import SessionLocal
 from app.models.user import User
+from app.services.auth_service import auth_service
 from app.services.category_service import category_service
+from app.services.token_service import ALL_SCOPES, PREFIX, token_service
 
 _bearer = HTTPBearer()
+USER_SCOPES = frozenset(ALL_SCOPES)
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    """Who is acting: a user session or an agent token, and with which scopes."""
+
+    user: User
+    actor: str  # "user" | "agent"
+    token_id: int | None
+    scopes: frozenset[str]
+
+    def has(self, scope: str) -> bool:
+        return scope in self.scopes
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -31,27 +48,39 @@ def require_owned_category(db: Session, category_id: int, user_id: int) -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found.")
 
 
-def get_current_user(
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail, headers={"WWW-Authenticate": "Bearer"})
+
+
+def get_auth_context(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(_bearer),
     db: Session = Depends(get_db),
-) -> User:
-    token = credentials.credentials
-    user_id = decode_access_token(token)
-    if user_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    from app.services.auth_service import auth_service
-    user = auth_service.get_by_id(db, user_id)
-    if not user or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found or inactive.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return user
+) -> AuthContext:
+    """Resolve the bearer credential: `fzw_…` is an agent token, anything else the session JWT."""
+    secret = credentials.credentials
+    if secret.startswith(PREFIX):
+        row = token_service.verify(db, secret)
+        if row is None:
+            raise _unauthorized("Invalid or revoked token.")
+        user = auth_service.get_by_id(db, row.user_id)
+        if not user or not user.is_active:
+            raise _unauthorized("User not found or inactive.")
+        ctx = AuthContext(user=user, actor="agent", token_id=row.id, scopes=frozenset(row.scopes))
+    else:
+        user_id = decode_access_token(secret)
+        if user_id is None:
+            raise _unauthorized("Invalid or expired token.")
+        user = auth_service.get_by_id(db, user_id)
+        if not user or not user.is_active:
+            raise _unauthorized("User not found or inactive.")
+        ctx = AuthContext(user=user, actor="user", token_id=None, scopes=USER_SCOPES)
+    request.state.auth = ctx
+    return ctx
+
+
+def get_current_user(ctx: AuthContext = Depends(get_auth_context)) -> User:
+    return ctx.user
 
 
 # Convenience dependency annotations

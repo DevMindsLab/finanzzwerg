@@ -1,11 +1,12 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.body_limit import BodySizeLimitMiddleware
 from app.api.errors import RequestIdMiddleware
+from app.api.scopes import scope_guard
 from app.api.v1 import auth, budgets, categories, dashboard, imports, presets, rules, transactions
 from app.config import settings
 
@@ -49,16 +50,39 @@ app.add_middleware(
 )
 
 # ── Routers ───────────────────────────────────────────────────────────────────
+# Every router but auth runs behind the scope guard (users pass, agent tokens
+# are checked per path). The auth router keeps register/login free of any
+# credential check; its protected /me routes carry the guard themselves.
 PREFIX = "/api/v1"
+GUARD = [Depends(scope_guard)]
 
-app.include_router(auth.router,          prefix=f"{PREFIX}/auth",          tags=["auth"])
-app.include_router(transactions.router,  prefix=f"{PREFIX}/transactions",  tags=["transactions"])
-app.include_router(categories.router,    prefix=f"{PREFIX}/categories",    tags=["categories"])
-app.include_router(rules.router,         prefix=f"{PREFIX}/rules",         tags=["rules"])
-app.include_router(imports.router,       prefix=f"{PREFIX}/imports",       tags=["imports"])
-app.include_router(presets.router,       prefix=f"{PREFIX}/presets",       tags=["presets"])
-app.include_router(budgets.router,       prefix=f"{PREFIX}/budgets",       tags=["budgets"])
-app.include_router(dashboard.router,     prefix=f"{PREFIX}/dashboard",     tags=["dashboard"])
+app.include_router(auth.router,         prefix=f"{PREFIX}/auth",         tags=["auth"])
+app.include_router(transactions.router, prefix=f"{PREFIX}/transactions", tags=["transactions"], dependencies=GUARD)
+app.include_router(categories.router,   prefix=f"{PREFIX}/categories",   tags=["categories"],   dependencies=GUARD)
+app.include_router(rules.router,        prefix=f"{PREFIX}/rules",        tags=["rules"],        dependencies=GUARD)
+app.include_router(imports.router,      prefix=f"{PREFIX}/imports",      tags=["imports"],      dependencies=GUARD)
+app.include_router(presets.router,      prefix=f"{PREFIX}/presets",      tags=["presets"],      dependencies=GUARD)
+app.include_router(budgets.router,      prefix=f"{PREFIX}/budgets",      tags=["budgets"],      dependencies=GUARD)
+app.include_router(dashboard.router,    prefix=f"{PREFIX}/dashboard",    tags=["dashboard"],    dependencies=GUARD)
+
+
+# ── Reserved prefixes ────────────────────────────────────────────────────────
+# The token management and audit routers arrive in later tasks. Until then a
+# guarded fallback keeps the scope guard in charge of these paths, so an agent
+# token already answers 403 where everybody else gets the usual 404.
+def _not_implemented(reserved_path: str = "") -> None:
+    raise HTTPException(status_code=404)
+
+
+for _prefix in ("/api/v1/tokens", "/api/v1/audit"):
+    for _path in (_prefix, f"{_prefix}/{{reserved_path:path}}"):
+        app.add_api_route(
+            _path,
+            _not_implemented,
+            methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+            include_in_schema=False,
+            dependencies=[Depends(scope_guard)],
+        )
 
 
 @app.get("/health", tags=["meta"])
