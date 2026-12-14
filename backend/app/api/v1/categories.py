@@ -23,11 +23,13 @@ from app.services.transaction_service import transaction_service
 router = APIRouter()
 
 
-def _deletable_category(db: Session, category_id: int, user_id: int) -> Category:
+def _deletable_category(db: Session, category_id: int, user_id: int, *, lock: bool = False) -> Category:
     """The user's category if it can be deleted at all: 404 when there is none, 400 for a default one. An agent's
-    request calls this inside its transaction (agent_writes): the row it gets is the one committed when the write is
-    serialized, not one read before the request waited for the lock."""
-    cat = category_service.get_by_id(db, category_id, user_id)
+    request calls this inside its transaction (agent_writes), with `lock`: category_service.lock_tree has taken the
+    data locks first (lock_order.py) — the tree's transactions, rules, budget, then the category — so the row it
+    returns, and the before-states the delete route captures right after, are the ones committed when the write was
+    serialized, not ones read before the request waited for a user's write that held one of those rows."""
+    cat = category_service.lock_tree(db, category_id, user_id) if lock else category_service.get_by_id(db, category_id, user_id)
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found.")
     if cat.is_default:
@@ -165,7 +167,10 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
     # the inbox, and the database removes its rules and its budget. Each of those
     # rows gets its own entry, next to the category's, so an undo can restore them.
     with agent_transaction(db, ctx) as session:
-        cat = _deletable_category(session, category_id, ctx.user.id)
+        # The locks first (lock_tree, lock_order.py), then the captures: read as they were locked, a user's write
+        # that held one of these rows has landed by now — a before-state from in front of the locks would be stale,
+        # and the undo would write it back over that write.
+        cat = _deletable_category(session, category_id, ctx.user.id, lock=True)
         token = agent_token(session, ctx)
         check_delete(token)
         before = capture_category(cat)
@@ -174,10 +179,11 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
         budget = budget_service.get_by_category(session, category_id, ctx.user.id)
         removed_budgets = [(budget.id, capture_budget(budget))] if budget is not None else []
         check_daily_writes(session, ctx.token_id, token, 1 + len(unlinked) + len(removed) + len(removed_budgets))
-        # The category was looked up under the lock; the user can still delete it in between, here. A delete that
-        # deleted nothing is the 404 of a missing row, and writes no entry (the transaction rolls back). The service
-        # locks every row the delete reaches first, in the lock order (lock_order.py), then writes.
-        if not category_service.delete(session, category_id, ctx.user.id):
+        # The tree has been locked since _deletable_category, so nothing of it changes until the commit; the service
+        # is told so and does not lock again. A delete that deleted nothing remains the 404 of a missing row and
+        # writes no entry (the transaction rolls back). It locks every row the delete reaches first, in the lock
+        # order (lock_order.py), then writes — the user's path, which calls it without the flag.
+        if not category_service.delete(session, category_id, ctx.user.id, locked=True):
             raise HTTPException(status_code=404, detail="Category not found.")
         # The service's bulk UPDATE bypasses the identity map: expire and read the rows fresh.
         session.expire_all()

@@ -58,8 +58,10 @@ class CategoryService:
         lock_rows(db, Category, Category.user_id == user_id, Category.id == category_id, load=True)
         return self.get_by_id(db, category_id, user_id)
 
-    def delete(self, db: Session, category_id: int, user_id: int) -> bool:
-        category = self.lock_tree(db, category_id, user_id)
+    def delete(self, db: Session, category_id: int, user_id: int, *, locked: bool = False) -> bool:
+        """`locked`: an agent's request locked the tree before it captured its before-states (the router, through
+        lock_tree); the locks are not taken again, the rows are the ones it holds."""
+        category = self.get_by_id(db, category_id, user_id) if locked else self.lock_tree(db, category_id, user_id)
         if not category:
             return False
         linked = db.query(Transaction).filter(

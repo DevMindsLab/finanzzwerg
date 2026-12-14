@@ -7,7 +7,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import String, event, insert, select
+from sqlalchemy import String, event, insert, select, update
 
 from agent_helpers import REQUEST_ID, agent
 from app.database import SessionLocal, engine
@@ -1479,6 +1479,74 @@ def test_an_undo_and_the_cleared_import_history_never_deadlock(client, make_user
     assert (uncategorized.category_id, uncategorized.status.value, uncategorized.import_job_id) == (None, "uncategorized", None)
     assert [m.resource_id for m in undo_rows(db, writer.user.id)] == [str(delete_entry.id), str(categorize_entry.id)]
     assert client.get(f"{API}/imports/", headers=auth(jwt)).json() == []
+
+
+class HeldEdit(threading.Thread):
+    """A session of the user's with an uncommitted edit of one transaction: it holds the row's lock from `locked` on
+    until `release()` — or until TIMEOUT — then commits. The user's write in flight while an agent's request arrives."""
+
+    def __init__(self, txn_id: int, **values) -> None:
+        super().__init__(daemon=True)
+        self.txn_id, self.values = txn_id, values
+        self.locked = threading.Event()
+        self._release = threading.Event()
+
+    def run(self) -> None:
+        with SessionLocal() as session:
+            session.execute(update(Transaction).where(Transaction.id == self.txn_id).values(**self.values))
+            self.locked.set()
+            self._release.wait(TIMEOUT)
+            session.commit()
+
+    def release(self) -> None:
+        self._release.set()
+
+
+def test_a_category_delete_captures_its_before_states_under_the_lock(client, make_user, db):
+    """The window the review found: the agent's delete captured the category, its transactions, its rules and its
+    budget before category_service.lock_tree took the data locks — only the token's row was held. A user's write in
+    flight on a linked transaction (its UPDATE holds the row, not yet committed) was invisible to those captures; the
+    locks waited for it, it committed, and the delete went on with the stale before-state in its audit rows, which
+    the undo wrote back over the user's change.
+
+    The locks come first now (lock_tree through _deletable_category, lock_order.py) and the captures read the rows as
+    they were locked: the user's edit has landed by then, the audit before-state is the state at delete time, and the
+    undo restores exactly that."""
+    email, jwt = make_user()
+    writer = fresh_agent(db, email, deleting=True)
+    kiosk = create_category(client, jwt, "Kiosk")
+    txn = manual(client, jwt, description="Coffee", category_id=kiosk["id"])
+    edit = HeldEdit(txn["id"], description="Tea")
+    edit.start()
+    assert edit.locked.wait(TIMEOUT), "the user's edit never took the row"
+
+    delete_thread, deleted = request_in_thread(lambda: client.delete(f"{CATEGORIES}/{kiosk['id']}", headers=writer.headers))
+    try:
+        wait_for_lock_waiters(1)  # the delete waits for the user's edit: the locks come before the captures now
+        assert "response" not in deleted, "the delete answered while the user's edit held the row"
+    finally:
+        edit.release()
+        edit.join(TIMEOUT)
+    delete_thread.join(TIMEOUT)
+    assert not delete_thread.is_alive(), "the delete did not finish"
+
+    assert deleted["response"].status_code == 204, deleted["response"].text
+    unit = agent_rows(db, writer.token.id)
+    assert [r.action for r in unit] == ["category.delete", "transaction.update"]
+    link = unit[1]
+    assert (link.before["description"], link.after["description"]) == ("Tea", "Tea")  # the state at delete time
+    assert (link.before["category_id"], link.after["category_id"]) == (kiosk["id"], None)
+    assert txn_row(db, txn["id"]).category_id is None
+
+    response = undo(client, jwt, link.id)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"undone": 1, "skipped": 0}
+    row = txn_row(db, txn["id"])
+    assert (row.description, row.category_id) == ("Tea", kiosk["id"])  # the user's edit stands, the link is back
+    assert agent_writes.capture_transaction(row) == link.before
+    marked, = undo_rows(db, writer.user.id)
+    assert marked.after == {"undone_entry_ids": [r.id for r in unit]}
 
 
 # ── The gaps the undo review named ───────────────────────────────────────────
