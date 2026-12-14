@@ -1,9 +1,12 @@
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.models.budget import Budget
 from app.models.category import Category
+from app.models.rule import Rule
 from app.models.transaction import Transaction, TransactionStatus
 from app.schemas.category import CategoryCreate, CategoryUpdate
+from app.services.lock_order import lock_rows
 
 
 class CategoryService:
@@ -41,8 +44,24 @@ class CategoryService:
         db.refresh(category)
         return category
 
-    def delete(self, db: Session, category_id: int, user_id: int) -> bool:
-        category = self.get_by_id(db, category_id, user_id)
+    def lock_tree(self, db: Session, category_id: int, user_id: int) -> Category | None:
+        """Lock, in the lock order (lock_order.py), every row the delete of the category touches: its transactions
+        (the links it unsets), its rules, its budget, then the category itself, read as it is locked — None when
+        there is no such category. The database removes the rules and the budget when the category goes; taken
+        one statement at a time, the delete locked the category first and those rows after it, the order an undo
+        takes them in reversed. Every delete calls this right before its first write (`delete`)."""
+        if self.get_by_id(db, category_id, user_id) is None:
+            return None
+        lock_rows(db, Transaction, Transaction.user_id == user_id, Transaction.category_id == category_id)
+        lock_rows(db, Rule, Rule.user_id == user_id, Rule.category_id == category_id)
+        lock_rows(db, Budget, Budget.user_id == user_id, Budget.category_id == category_id)
+        lock_rows(db, Category, Category.user_id == user_id, Category.id == category_id, load=True)
+        return self.get_by_id(db, category_id, user_id)
+
+    def delete(self, db: Session, category_id: int, user_id: int, *, locked: bool = False) -> bool:
+        """`locked`: an agent's request locked the tree before it captured its before-states (the router, through
+        lock_tree); the locks are not taken again, the rows are the ones it holds."""
+        category = self.get_by_id(db, category_id, user_id) if locked else self.lock_tree(db, category_id, user_id)
         if not category:
             return False
         linked = db.query(Transaction).filter(

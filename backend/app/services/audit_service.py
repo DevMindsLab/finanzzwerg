@@ -15,6 +15,18 @@ from app.models.audit_log import AuditLog
 if TYPE_CHECKING:
     from app.api.deps import AuthContext
 
+# The imported CSV line a transaction's state carries (`agent_writes.capture_transaction`): kept in the stored row
+# so that an undo recreates a deleted imported row exactly, left out of the listing unless asked for (a line of
+# 100 KB is about 200 KB per entry, and a page holds up to 500).
+RAW_DATA = "raw_data"
+
+
+def without_raw(state: dict | None) -> dict | None:
+    """A before or after state without its raw_data key; None stays None, the other keys as they are."""
+    if state is None:
+        return None
+    return {key: value for key, value in state.items() if key != RAW_DATA}
+
 
 class AuditService:
     def record(

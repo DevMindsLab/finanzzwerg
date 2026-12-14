@@ -28,6 +28,7 @@ from app.schemas.transaction import (
 )
 from app.services.agent_writes import agent_token, agent_transaction, audit_rows, capture_rule, capture_transaction
 from app.services.limits_service import check_bulk, check_daily_writes, check_delete
+from app.services.lock_order import lock_rows
 from app.services.rule_service import rule_service
 from app.services.transaction_service import transaction_service
 
@@ -376,6 +377,9 @@ def bulk_categorize(
     if ctx.actor == "user":
         return {"updated": transaction_service.bulk_categorize(db, data, ctx.user.id)}
     with agent_transaction(db, ctx) as session:
+        # The lock order (lock_order.py): the rows of the request are locked, ascending by id, before they are
+        # read for the entries — held until the commit, so the before-states are the committed ones.
+        lock_rows(session, Transaction, Transaction.user_id == ctx.user.id, Transaction.id.in_(data.transaction_ids))
         # The bulk UPDATE bypasses the identity map, so the rows are read before
         # and (expired, fresh) after it for the audit entries.
         token = agent_token(session, ctx)
@@ -384,7 +388,7 @@ def bulk_categorize(
         # Conservative: every owned id may change. The rows are written only for those that do.
         check_daily_writes(session, ctx.token_id, token, len(owned))
         before = [(t.id, capture_transaction(t)) for t in owned]
-        updated = transaction_service.bulk_categorize(session, data, ctx.user.id)
+        updated = transaction_service.bulk_categorize(session, data, ctx.user.id, locked=True)
         session.expire_all()
         after = {t.id: capture_transaction(t) for t in transaction_service.get_by_ids(session, data.transaction_ids, ctx.user.id)}
         audit_rows(

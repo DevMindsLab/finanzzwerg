@@ -7,10 +7,11 @@ import pytest
 from sqlalchemy import event
 
 from agent_helpers import REQUEST_ID, actions, agent, entries
-from app.database import SessionLocal, engine
+from app.database import engine
 from app.services.category_service import category_service
 from helpers import API, auth, create_category
 from lock_helpers import TIMEOUT, a_held_after_its_count, is_lock, lock_held, request_in_thread, wait_for_lock_waiters
+from undo_helpers import held_after
 
 BUDGETS = f"{API}/budgets"
 PRESETS = f"{API}/presets"
@@ -151,26 +152,46 @@ def test_a_category_the_user_deleted_meanwhile_answers_404_and_writes_no_row(cli
 
 
 def test_a_category_delete_that_deleted_nothing_answers_404_and_writes_no_row(client, make_user, db, monkeypatch):
-    """The category is there under the lock and gone by the time the service deletes it (the user was faster in
-    between): the service's False is honoured — 404, no row."""
+    """The service's False is honoured — 404, no row, the category stays. The case this test used to force — the
+    category there under the agent's lookup and gone by the service's delete, the user faster in between — cannot
+    occur anymore: the agent's delete locks the tree before it captures anything (lock_order.py), so a user's
+    delete arriving meanwhile waits for it (the test below). The False is injected where the service would report
+    it."""
     email, jwt = make_user()
     writer = agent(db, email, limits={"allow_delete": True})
     food = create_category(client, jwt, "Food")
-    real = category_service.get_transactions
-
-    def the_user_deletes_first(session, category_id, user_id):
-        with SessionLocal() as other:
-            assert category_service.delete(other, category_id, user_id)  # between the agent's lookup and its delete
-        return real(session, category_id, user_id)
-
-    monkeypatch.setattr(category_service, "get_transactions", the_user_deletes_first)
+    monkeypatch.setattr(category_service, "delete", lambda *args, **kwargs: False)
 
     response = client.delete(f"{CATEGORIES}/{food['id']}", headers=writer.headers)
 
     assert response.status_code == 404, response.text
     assert response.json() == {"detail": "Category not found."}
     assert actions(db, writer.token.id) == []
-    assert food["id"] not in [c["id"] for c in client.get(f"{CATEGORIES}/", headers=auth(jwt)).json()]
+    assert [c["id"] for c in client.get(f"{CATEGORIES}/", headers=auth(jwt)).json() if c["id"] == food["id"]] == [food["id"]]
+
+
+def test_a_user_s_category_delete_arriving_while_the_agent_s_delete_holds_the_tree_waits_for_it(client, make_user, db):
+    """The agent's delete holds the tree (held right after its lock on the category); the user's delete of the same
+    category arrives and waits for that lock instead of slipping in between the agent's captures and its delete —
+    the window that left a stale before-state in the audit rows. The agent commits (204, one category.delete row),
+    the user's delete then finds nothing and answers 204 like any delete of a missing category: no deadlock, the
+    category gone once."""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"allow_delete": True})
+    food = create_category(client, jwt, "Food")
+    assert client.get(f"{CATEGORIES}/", headers=writer.headers).status_code == 200  # last_used_at is fresh
+
+    with held_after(lambda statement: "FROM categories" in statement and "FOR UPDATE" in statement, lambda: client.delete(f"{CATEGORIES}/{food['id']}", headers=writer.headers)) as (agent_outcome, join):
+        user_thread, user = request_in_thread(lambda: client.delete(f"{CATEGORIES}/{food['id']}", headers=auth(jwt)))
+        join(user_thread)
+        wait_for_lock_waiters(1)  # the user's delete waits for the agent's lock on the category
+        assert "response" not in user, "the user's delete slipped past the agent's locks"
+    assert not user_thread.is_alive(), "the user's delete did not finish"
+
+    assert agent_outcome["response"].status_code == 204, agent_outcome["response"].text
+    assert user["response"].status_code == 204, user["response"].text
+    assert actions(db, writer.token.id) == ["category.delete"]
+    assert [c["id"] for c in client.get(f"{CATEGORIES}/", headers=auth(jwt)).json() if c["id"] == food["id"]] == []
 
 
 # ── Every write with an id, in sequence ──────────────────────────────────────

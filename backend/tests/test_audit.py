@@ -6,8 +6,9 @@ from app.database import SessionLocal
 from app.models import AuditLog
 from app.services.audit_service import audit_service
 from app.services.auth_service import auth_service
+from app.models.transaction import Transaction
 from app.services.token_service import token_service
-from helpers import auth
+from helpers import auth, list_transactions, upload_csv
 
 API = "/api/v1"
 ENTRY_FIELDS = {
@@ -215,3 +216,102 @@ def test_agent_token_cannot_read_the_audit_log(client, make_user, db):
     assert response.status_code == 403
     assert response.json()["detail"] == "Not allowed with an agent token."
     assert len(client.get(f"{API}/audit/", headers=auth(jwt)).json()) == 1
+
+
+# ── raw_data: kept in the stored rows, left out of the listing unless asked for ──
+
+RAW_LINE = {"date": "2026-01-07", "amount": "-1.00", "description": "Supermarkt"}
+
+
+def edited_imports(client, jwt: str, writer, dates: tuple[str, ...]) -> list[AuditLog]:
+    """An agent's PATCH of one imported row per date: `transaction.update` entries whose before and after carry the
+    row's raw_data, oldest first."""
+    upload_csv(client, jwt, [[date, "-1.00", "Supermarkt"] for date in dates])
+    by_date = {row["date"]: row for row in list_transactions(client, jwt)}
+    for date in dates:
+        assert client.patch(f"{API}/transactions/{by_date[date]['id']}", headers=writer.headers, json={"description": f"Tea {date}"}).status_code == 200
+    entries = db_entries(client, jwt, writer)
+    assert len(entries) == len(dates) and [entry.before["raw_data"]["date"] for entry in entries] == list(dates)
+    return entries
+
+
+def db_entries(client, jwt: str, writer) -> list[AuditLog]:
+    from app.database import SessionLocal
+
+    with SessionLocal() as session:
+        return session.query(AuditLog).filter(AuditLog.api_token_id == writer.token.id).order_by(AuditLog.id).all()
+
+
+def test_the_listing_leaves_raw_data_out_of_before_and_after(client, make_user, db):
+    """An audit row carries an imported row's raw line in before and after (100 KB for a long CSV line, two copies per
+    entry), so that an undo can recreate the row exactly. The listing leaves the key out unless it is asked for: the
+    stored rows stay complete, and an undo after such a listing still restores the raw line."""
+    from undo_helpers import fresh_agent, undo
+
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    upload_csv(client, jwt, [["2026-01-07", "-1.00", "Supermarkt"]])
+    imported = list_transactions(client, jwt)[0]
+    assert client.patch(f"{API}/transactions/{imported['id']}", headers=writer.headers, json={"description": "Tea"}).status_code == 200
+    stored, = db_entries(client, jwt, writer)
+    assert (stored.before["raw_data"], stored.after["raw_data"]) == (RAW_LINE, RAW_LINE)
+    assert stored.before["description"] == "Supermarkt" and stored.after["description"] == "Tea"
+    add_entry(db, auth_service.get_by_email(db, email), "user row")  # a user's row: before stays null
+
+    entries = page(client, jwt)
+
+    agent_entry = next(entry for entry in entries if entry["id"] == stored.id)
+    assert set(agent_entry) == ENTRY_FIELDS
+    for served, kept in ((agent_entry["before"], stored.before), (agent_entry["after"], stored.after)):
+        assert "raw_data" not in served, served
+        assert served == {key: value for key, value in kept.items() if key != "raw_data"}
+    assert [entry["before"] for entry in entries if entry["id"] != stored.id] == [None]  # a null state stays null
+    db.expire_all()
+    assert db.get(AuditLog, stored.id).before["raw_data"] == RAW_LINE  # the stored row is untouched
+
+    assert undo(client, jwt, stored.id).json() == {"undone": 1, "skipped": 0}
+
+    row = db.query(Transaction).filter(Transaction.id == imported["id"]).one()
+    assert (row.description, row.raw_data) == ("Supermarkt", RAW_LINE)
+
+
+def test_the_listing_shows_raw_data_when_include_raw_is_asked_for(client, make_user, db):
+    from undo_helpers import fresh_agent
+
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    entries = edited_imports(client, jwt, writer, ("2026-01-07",))
+
+    shown = page(client, jwt, include_raw="true")
+    plain = page(client, jwt)
+
+    assert [entry["id"] for entry in shown] == [entry.id for entry in entries]
+    assert [entry["before"]["raw_data"] for entry in shown] == [RAW_LINE] and [entry["after"]["raw_data"] for entry in shown] == [RAW_LINE]
+    assert all("raw_data" not in state for entry in plain for state in (entry["before"], entry["after"]))
+    assert page(client, jwt, include_raw="false") == plain
+
+
+@pytest.mark.parametrize("value", ["maybe", "", "2", "truee"])
+def test_an_include_raw_that_is_not_a_boolean_is_the_frameworks_422(client, make_user, value):
+    _, jwt = make_user()
+
+    response = client.get(f"{API}/audit/", headers=auth(jwt), params={"include_raw": value})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["query", "include_raw"]
+
+
+def test_before_id_pages_the_same_with_and_without_raw_data(client, make_user, db):
+    from undo_helpers import fresh_agent
+
+    email, jwt = make_user()
+    writer = fresh_agent(db, email)
+    entries = edited_imports(client, jwt, writer, ("2026-01-07", "2026-01-08", "2026-01-09"))
+
+    def ids(**params) -> list[int]:
+        return [entry["id"] for entry in page(client, jwt, **params)]
+
+    assert ids(limit=2) == [entries[2].id, entries[1].id] == ids(limit=2, include_raw="true")
+    assert ids(limit=2, before_id=entries[1].id) == [entries[0].id] == ids(limit=2, before_id=entries[1].id, include_raw="true")
+    assert ids(before_id=entries[0].id) == [] == ids(before_id=entries[0].id, include_raw="true")
+    assert ids(include_raw="true") == [entry.id for entry in reversed(entries)]

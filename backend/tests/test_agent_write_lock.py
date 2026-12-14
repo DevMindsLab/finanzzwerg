@@ -16,7 +16,7 @@ from app.services import agent_writes
 from app.services.limits_service import effective_limits, validate_limits
 from app.services.transaction_service import transaction_service
 from conftest import PASSWORD
-from helpers import API, auth, list_transactions
+from helpers import API, auth, create_category, list_transactions
 from lock_helpers import TIMEOUT, a_held_after_its_count, is_count, is_lock, lock_held, lock_is_free, request_in_thread, wait_for_lock_waiters
 
 TXNS = f"{API}/transactions"
@@ -268,3 +268,110 @@ def test_every_agent_write_locks_the_token_before_its_first_count(client, make_u
     # Kept are only the locks and the counts: every request shows "lock, count" — 20 requests over the 19 endpoints.
     sequence = ["lock" if is_lock(s) else "count" for s in statements if is_lock(s) or is_count(s)]
     assert sequence == ["lock", "count"] * 20, sequence
+
+
+def _table_of(statement: str) -> str:
+    """The table a lock or a write statement names: the one a lock or a DELETE reads from, or the one INSERT or UPDATE writes."""
+    normalised = " ".join(statement.split())
+    verb, _, rest = normalised.partition(" ")
+    if verb == "INSERT":
+        return rest.split(" ")[1].split("(")[0]
+    if verb == "UPDATE":
+        return rest.split(" ")[0]
+    return rest.split(" FROM ")[1].split(" ")[0]
+
+
+def _data_locks(statements: list[str]) -> list[tuple[int, str]]:
+    """The explicit row locks on data rows (the token's row left out), with their place among the statements."""
+    return [(i, _table_of(s)) for i, s in enumerate(statements) if "FOR UPDATE" in s and "api_tokens" not in s]
+
+
+def _first_write(statements: list[str], tables: set[str] | None = None) -> int:
+    """The first INSERT, UPDATE or DELETE on a data row (the token's last_used_at refresh is not one) — on one of
+    `tables` when given. Past the end for a request that writes nothing."""
+    return next(
+        (
+            i
+            for i, s in enumerate(statements)
+            if s.lstrip().startswith(("INSERT", "UPDATE", "DELETE"))
+            and _table_of(s) != "api_tokens"
+            and (tables is None or _table_of(s) in tables)
+        ),
+        len(statements),
+    )
+
+
+def test_a_write_that_reaches_several_tables_locks_them_in_the_lock_order_before_its_first_write(client, make_user, db):
+    """One lock order (services/lock_order.py): transactions, rules, budgets, csv_presets, categories. Every write
+    that touches rows of several tables — a rule create or update with its apply, an apply, a bulk categorize, a
+    category delete with its fan-out — first locks the rows of each table it may change through `lock_rows`: one
+    statement per table, ascending by id, the tables in the order. An agent's request is one transaction, so
+    all of its locks come before its first write (a rule create locks the transactions before the rule's INSERT,
+    whose category gets the database's key-share lock); a user's rule create commits the rule on its own before
+    the apply, which locks before it writes. The token's row stays the first lock of an agent's request.
+
+    Before: a rule update locked the rule first and the transactions then (the deadlock of the undo review), and
+    the others took their rows one statement at a time."""
+    email, jwt = make_user()
+    writer = agent(db, email, limits={"allow_delete": True})
+    food = create_category(client, jwt, "Food")
+
+    def inbox(description: str) -> dict:
+        return client.post(f"{TXNS}/", headers=auth(jwt), json=_payload(description=description)).json()
+
+    def full_category(name: str) -> dict:
+        """A category with a rule, a budget and a linked transaction: what its delete reaches."""
+        category = create_category(client, jwt, name)
+        assert client.post(f"{API}/rules/", headers=auth(jwt), json={"name": f"rule {name}", "pattern": "zzz", "category_id": category["id"]}).status_code == 201
+        assert client.post(f"{API}/budgets/", headers=auth(jwt), json={"category_id": category["id"], "amount": "100.00"}).status_code == 201
+        assert client.post(f"{TXNS}/", headers=auth(jwt), json=_payload(category_id=category["id"])).status_code == 201
+        return category
+
+    spare, theirs = full_category("Spare"), full_category("Theirs")
+    aof = [inbox("Aof one"), inbox("Aof two")]
+    uof = [inbox("Uof one"), inbox("Uof two")]
+    made: dict[str, int] = {}
+
+    def user_apply_all() -> tuple[str, str, dict]:
+        # One row left its category since the rule was created: the apply moves it back, so the request writes.
+        assert client.patch(f"{TXNS}/{uof[0]['id']}", headers=auth(jwt), json={"category_id": theirs["id"]}).status_code == 200
+        return "POST", f"{API}/rules/apply", {"params": {"apply_mode": "all"}}
+
+    # (actor, label, the request — anything it sets up first is done before the statements are recorded —, the
+    # tables it locks in order, the key the created rule's id is kept under)
+    cases = [
+        ("agent", "create a rule, apply inbox", lambda: ("POST", f"{API}/rules/", {"json": {"name": "agent rule", "pattern": "Aof", "category_id": food["id"]}}), ["transactions"], "agent"),
+        ("user", "create a rule, apply inbox", lambda: ("POST", f"{API}/rules/", {"json": {"name": "user rule", "pattern": "Uof", "category_id": food["id"]}}), ["transactions"], "user"),
+        ("agent", "update a rule, apply all", lambda: ("PATCH", f"{API}/rules/{made['agent']}", {"json": {"category_id": spare["id"]}, "params": {"apply_mode": "all"}}), ["transactions"], None),
+        ("user", "apply all", user_apply_all, ["transactions"], None),
+        ("agent", "bulk categorize", lambda: ("POST", f"{TXNS}/bulk-categorize", {"json": {"transaction_ids": [t["id"] for t in aof], "category_id": food["id"]}}), ["transactions"], None),
+        ("user", "bulk categorize", lambda: ("POST", f"{TXNS}/bulk-categorize", {"json": {"transaction_ids": [t["id"] for t in uof], "category_id": food["id"]}}), ["transactions"], None),
+        ("agent", "delete a category", lambda: ("DELETE", f"{API}/categories/{spare['id']}", {}), ["transactions", "rules", "budgets", "categories"], None),
+        ("user", "delete a category", lambda: ("DELETE", f"{API}/categories/{theirs['id']}", {}), ["transactions", "rules", "budgets", "categories"], None),
+    ]
+    for actor, label, request, tables, keep in cases:
+        method, path, kwargs = request()
+        statements: list[str] = []
+
+        def record(conn, cursor, statement, parameters, context, executemany) -> None:
+            statements.append(" ".join(statement.split()))
+
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            response = client.request(method, path, headers=writer.headers if actor == "agent" else auth(jwt), **kwargs)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+
+        assert response.status_code in (200, 201, 204), (label, response.text)
+        if keep is not None:
+            made[keep] = response.json()["id"]
+        locks = _data_locks(statements)
+        assert [table for _, table in locks] == tables, (label, [table for _, table in locks], statements)
+        for i, table in locks:
+            assert statements[i].endswith(f"ORDER BY {table}.id FOR UPDATE"), (actor, label, statements[i])
+        # An agent's request holds every lock before any of its writes; a user's before the first write of a table it locks.
+        assert max(i for i, _ in locks) < _first_write(statements, None if actor == "agent" else set(tables)), (actor, label, statements)
+        if actor == "agent":
+            # The token's row is the first lock of the request (after the auth path's reads and its last_used_at refresh).
+            first_lock = next(i for i, statement in enumerate(statements) if "FOR UPDATE" in statement)
+            assert "api_tokens" in statements[first_lock], (label, statements[first_lock])

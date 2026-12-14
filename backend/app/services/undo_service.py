@@ -25,10 +25,10 @@ first.
 One transaction: the token row is locked first (the lock an agent write takes first of all,
 so a write of that token waits and reads the restored rows afterwards), then the data rows the
 undo compares: per table in one statement, ascending by id, before the first write and whatever
-the order of the units (the order of a bulk write, which updates ascending ids, and the table
-order of an account deletion, so none of the three takes a row the other holds while waiting for
-one the other wants). A user editing the same row at that moment waits for that lock, and the
-row is judged after the wait. Every check runs before the first write; a conflict raises, the
+the order of the units — in the one lock order every path that reaches several tables keeps
+(lock_order.py), so no writer holds a row the undo waits for while waiting for one the undo
+holds. A user editing the same row at that moment waits for that lock, and the row is judged
+after the wait. Every check runs before the first write; a conflict raises, the
 transaction rolls back and nothing changes.
 
 An undone unit gets one `audit.undo` row (actor user, resource_id the unit's oldest row,
@@ -52,7 +52,7 @@ from app.api.errors import ApiError
 from app.models import Budget, Category, CSVPreset, ImportJob, MatchType, Rule, Transaction, TransactionStatus
 from app.models.api_token import ApiToken
 from app.models.audit_log import AuditLog
-from app.services import agent_writes
+from app.services import agent_writes, lock_order
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -82,9 +82,10 @@ UNDOABLE_ACTIONS = frozenset(
     }
 )
 MODEL_BY_TYPE = {"transaction": Transaction, "rule": Rule, "category": Category, "budget": Budget, "preset": CSVPreset}
-# The data rows are locked table by table in this order, that of an account deletion (auth_service.delete_account:
-# dependents before the categories), the other writer that takes rows of several tables in one transaction.
-LOCK_ORDER = (Transaction, Rule, Budget, CSVPreset, Category)
+# The data rows are locked table by table in the one order of lock_order.LOCK_ORDER: that of an account deletion
+# (auth_service.delete_account: dependents before the categories), the other writer that takes rows of several
+# tables in one transaction, and of every path that reaches several tables (rule_service, category_service).
+LOCK_ORDER = lock_order.LOCK_ORDER
 # Deleted parents before deleted children: a rule, a budget and a transaction link all need their category back
 # first. Kinds without such a constraint share the last rank.
 DELETE_ORDER = {"category": 0, "rule": 1, "budget": 2}
@@ -208,11 +209,12 @@ def ordered_rows(unit: Unit) -> list[AuditLog]:
 
 def lock_rows(db: Session, user_id: int, units: list[Unit]) -> None:
     """Every data row the units compare (their update and create rows: those that must exist), locked before the first
-    write: per table one statement, ascending by id, whatever the order of the units and of their rows. A bulk write of
-    another token updates ascending ids too, and the tables go in the order of an account deletion, so an undo and
-    either of them never hold a row the other waits for while waiting for one the other holds. The rows are read as
-    they are committed now: the checks that follow judge exactly what was locked. A deleted row to be inserted again
-    is not there to lock; its checks are reads."""
+    write: per table one statement, ascending by id, whatever the order of the units and of their rows, the tables
+    in the order of LOCK_ORDER (lock_order.py) — the order every path that reaches several tables locks in, so an
+    undo and a rule update with its apply, a category delete, a bulk write or an account deletion never hold a row
+    the other waits for while waiting for one the other holds. The rows are read as they are committed now: the
+    checks that follow judge exactly what was locked. A deleted row to be inserted again is not there to lock; its
+    checks are reads."""
     ids: dict[type, set[int]] = {}
     for unit in units:
         for entry in unit.rows:
@@ -220,13 +222,7 @@ def lock_rows(db: Session, user_id: int, units: list[Unit]) -> None:
                 ids.setdefault(MODEL_BY_TYPE[entry.resource_type], set()).add(_row_id(entry))
     for model in LOCK_ORDER:
         if ids.get(model):
-            db.execute(
-                select(model)
-                .where(model.id.in_(sorted(ids[model])), model.user_id == user_id)
-                .order_by(model.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
+            lock_order.lock_rows(db, model, model.user_id == user_id, ids=ids[model], load=True)
 
 
 def _load(db: Session, model, row_id: int, user_id: int):

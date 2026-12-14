@@ -191,6 +191,25 @@ def test_llms_txt_points_at_the_guide():
     assert "docs/agent-api.md" in LLMS.read_text(encoding="utf-8")
 
 
+AUDIT_SECTION = re.compile(r"^## \d+\. Audit log\n(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL)
+
+
+def test_the_guide_declares_what_the_audit_listing_does_with_raw_data():
+    """`GET /api/v1/audit/` leaves `raw_data` out of before and after unless `include_raw=true` is asked for — said
+    in the guide's audit section alone (the transactions listing has had its own sentence since M1), and a boolean
+    query parameter of that route in the OpenAPI document."""
+    section = AUDIT_SECTION.search(GUIDE.read_text(encoding="utf-8"))
+    assert section is not None, "the guide has no Audit log section"
+    assert "`include_raw=true`" in section.group(1) and "left out of the listing" in section.group(1)
+    assert "the stored rows keep it" in section.group(1)  # the undo routes restore from the rows, not the listing
+
+    parameters = app.openapi()["paths"]["/api/v1/audit/"]["get"]["parameters"]
+    include_raw = [parameter for parameter in parameters if parameter["name"] == "include_raw"]
+    assert len(include_raw) == 1, [parameter["name"] for parameter in parameters]
+    assert include_raw[0]["in"] == "query" and include_raw[0]["schema"]["type"] == "boolean"
+    assert include_raw[0]["schema"]["default"] is False
+
+
 def test_llms_txt_states_what_an_agent_can_do_since_m2():
     """The M1 sentence is gone; what an agent can do now is said, in the words the guide uses for it."""
     llms = LLMS.read_text(encoding="utf-8")

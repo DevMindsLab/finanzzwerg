@@ -23,11 +23,13 @@ from app.services.transaction_service import transaction_service
 router = APIRouter()
 
 
-def _deletable_category(db: Session, category_id: int, user_id: int) -> Category:
+def _deletable_category(db: Session, category_id: int, user_id: int, *, lock: bool = False) -> Category:
     """The user's category if it can be deleted at all: 404 when there is none, 400 for a default one. An agent's
-    request calls this inside its transaction (agent_writes): the row it gets is the one committed when the write is
-    serialized, not one read before the request waited for the lock."""
-    cat = category_service.get_by_id(db, category_id, user_id)
+    request calls this inside its transaction (agent_writes), with `lock`: category_service.lock_tree has taken the
+    data locks first (lock_order.py) — the tree's transactions, rules, budget, then the category — so the row it
+    returns, and the before-states the delete route captures right after, are the ones committed when the write was
+    serialized, not ones read before the request waited for a user's write that held one of those rows."""
+    cat = category_service.lock_tree(db, category_id, user_id) if lock else category_service.get_by_id(db, category_id, user_id)
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found.")
     if cat.is_default:
@@ -38,17 +40,20 @@ def _deletable_category(db: Session, category_id: int, user_id: int) -> Category
     return cat
 
 
-def _refuse_taken_name(db: Session, name: str, user_id: int) -> None:
-    """Another of the user's categories carries the name already: 409.
+def _refuse_taken_name(db: Session, name: str, user_id: int, *, own_id: int | None = None) -> None:
+    """Another of the user's categories carries the name already: 409. `own_id` is the category that is being
+    renamed: its own name is no other's.
 
     A user's request asks in front of its write. An agent's asks inside its transaction
     (agent_writes), right after the Idempotency-Key was claimed, so that the row it gets is
     the one committed when the write is serialized, and a retry with the key of a successful
-    create reaches the key's decision — the stored 201 — before this lookup. The 409 raised
-    inside the transaction rolls the claimed key row back: nothing was written, and the same
-    key can be used again.
+    create or rename reaches the key's decision — the stored 201 or 200 — before this lookup.
+    The 409 raised inside the transaction rolls the claimed key row back: nothing was written,
+    and the same key can be used again. Two renames to one name are decided one after the other
+    there too: the second finds the first's row, not the database's unique constraint.
     """
-    if category_service.get_by_name(db, name, user_id):
+    existing = category_service.get_by_name(db, name, user_id)
+    if existing is not None and existing.id != own_id:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Category '{name}' already exists.")
 
 
@@ -122,17 +127,17 @@ def update_category(
     db: Session = DB,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    if data.name:
-        existing = category_service.get_by_name(db, data.name, ctx.user.id)
-        if existing and existing.id != category_id:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Category '{data.name}' already exists.",
-            )
     if ctx.actor == "user":
+        if data.name:
+            _refuse_taken_name(db, data.name, ctx.user.id, own_id=category_id)
         cat = category_service.update(db, category_id, data, ctx.user.id)
     else:
         with agent_transaction(db, ctx) as session:
+            # Under the lock, after the Idempotency-Key was claimed (agent_writes): a replay of this rename answers the
+            # stored 200 before it gets here, and the 409 raised here rolls the claimed key row back, so the key can
+            # be retried. The name comes before the row, as on the user's path: 409, then 404.
+            if data.name:
+                _refuse_taken_name(session, data.name, ctx.user.id, own_id=category_id)
             cat = category_service.get_by_id(session, category_id, ctx.user.id)
             if cat is not None:
                 check_daily_writes(session, ctx.token_id, agent_token(session, ctx), 1)
@@ -162,7 +167,10 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
     # the inbox, and the database removes its rules and its budget. Each of those
     # rows gets its own entry, next to the category's, so an undo can restore them.
     with agent_transaction(db, ctx) as session:
-        cat = _deletable_category(session, category_id, ctx.user.id)
+        # The locks first (lock_tree, lock_order.py), then the captures: read as they were locked, a user's write
+        # that held one of these rows has landed by now — a before-state from in front of the locks would be stale,
+        # and the undo would write it back over that write.
+        cat = _deletable_category(session, category_id, ctx.user.id, lock=True)
         token = agent_token(session, ctx)
         check_delete(token)
         before = capture_category(cat)
@@ -171,9 +179,11 @@ def delete_category(category_id: int, request: Request, db: Session = DB, ctx: A
         budget = budget_service.get_by_category(session, category_id, ctx.user.id)
         removed_budgets = [(budget.id, capture_budget(budget))] if budget is not None else []
         check_daily_writes(session, ctx.token_id, token, 1 + len(unlinked) + len(removed) + len(removed_budgets))
-        # The category was looked up under the lock; the user can still delete it in between, here. A delete that
-        # deleted nothing is the 404 of a missing row, and writes no entry (the transaction rolls back).
-        if not category_service.delete(session, category_id, ctx.user.id):
+        # The tree has been locked since _deletable_category, so nothing of it changes until the commit; the service
+        # is told so and does not lock again. A delete that deleted nothing remains the 404 of a missing row and
+        # writes no entry (the transaction rolls back). It locks every row the delete reaches first, in the lock
+        # order (lock_order.py), then writes — the user's path, which calls it without the flag.
+        if not category_service.delete(session, category_id, ctx.user.id, locked=True):
             raise HTTPException(status_code=404, detail="Category not found.")
         # The service's bulk UPDATE bypasses the identity map: expire and read the rows fresh.
         session.expire_all()
